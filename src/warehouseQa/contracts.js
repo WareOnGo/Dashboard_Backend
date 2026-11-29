@@ -46,7 +46,8 @@ const review = z
           .object({
             field_key: field,
             note: note.min(1),
-            missed_rule_id: z.string().max(100).nullable().optional()
+            missed_rule_id: z.string().max(100).nullable().optional(),
+            context_hash: z.string().regex(/^[a-f0-9]{64}$/).optional()
           })
           .strict()
       )

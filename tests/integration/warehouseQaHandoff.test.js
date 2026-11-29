@@ -123,6 +123,121 @@ function approval(review, { human = [], approve = [power], assigneeId = 2 } = {}
 }
 const confirm = (run, body, actor = admin) => service.mutate(run.id, whid, 'confirm', body, actor);
 
+describe('admin media flags from AI review', () => {
+  const gallery = {
+    images: ['https://media.example.test/warehouse.jpg'],
+    videos: ['https://media.example.test/walkthrough.mp4'],
+    docs: ['https://media.example.test/plan.pdf']
+  };
+  const seed = (media) => db.warehouse.update({ where: { id: whid }, data: { media } });
+  const context = (review) => review.manual_fields.find((field) => field.key === 'media');
+  const flag = (review, changes = {}) => ({
+    field_key: 'media',
+    note: 'Check whether the photos and plan show this warehouse.',
+    context_hash: context(review).context_hash,
+    ...changes
+  });
+
+  test('existing evaluations expose current media for manual review without adding it to inference', async () => {
+    const { run, review } = await evaluated();
+    await seed(gallery);
+    const refreshed = await service.detail(run.id, whid, admin);
+    expect(context(refreshed)).toMatchObject({ key: 'media', type: 'media', value: gallery });
+    expect(context(refreshed).context_hash).toMatch(/^[a-f0-9]{64}$/);
+    expect(context(refreshed).context_hash).not.toBe(context(review).context_hash);
+    expect(refreshed.snapshot_id).toBe(review.snapshot_id);
+    expect(refreshed.fields).not.toHaveProperty('media');
+    expect((await repository.item(run.id, whid)).snapshot.fields).not.toHaveProperty('media');
+    expect(refreshed.candidates.some((candidate) => candidate.field_key === 'media')).toBe(false);
+  });
+
+  test('media hands off with human origin, a saved gallery and one warehouse audit, then follows normal verification', async () => {
+    await seed(gallery);
+    const { run, review } = await evaluated();
+    const before = await db.warehouse.findUnique({ where: { id: whid } });
+    const body = approval(review, { human: [flag(review)] });
+    const saved = await confirm(run, body);
+    const candidate = saved.candidates.find((item) => item.field_key === 'media');
+    expect(candidate).toMatchObject({
+      source: 'ADMIN', decision: 'APPROVED', value: gallery, evaluation_label: 'COVERAGE_GAP',
+      context_hash: context(review).context_hash, context_version: context(review).version
+    });
+    const assigned = await fieldReviews.detail(saved.handoff.review_id, employee);
+    const media = assigned.flags.find((item) => item.fieldKey === 'media');
+    expect(media).toMatchObject({ origin: 'HUMAN', originalValue: gallery, currentValue: gallery });
+    expect(media.qa).toMatchObject({ runBy: 'Raghav', snapshot_id: review.snapshot_id });
+    expect(assigned.flags.find((item) => item.fieldKey === power).origin).toBe('AI');
+    expect(await db.warehouse.findUnique({ where: { id: whid } })).toEqual(before);
+    expect((await confirm(run, body)).handoff.review_id).toBe(assigned.id);
+    expect(await db.warehouseFieldReview.count()).toBe(1);
+    expect((await repository.events(run.id, whid)).filter((event) => event.action === 'CONFIRM')).toHaveLength(1);
+    expect(await db.warehouseFieldReviewEvent.count({ where: { action: 'CREATED' } })).toBe(1);
+
+    const response = await fieldReviews.respond(assigned.id, media.id, {
+      requestId: randomUUID(), version: media.version, baselineVersion: media.currentVersion,
+      resolution: 'NO_CHANGE', explanation: 'Confirmed that these files belong to the warehouse.'
+    }, employee);
+    const awaiting = response.flags.find((item) => item.id === media.id);
+    expect(awaiting.status).toBe('AWAITING_ADMIN');
+    const verified = await fieldReviews.decide(assigned.id, media.id, {
+      requestId: randomUUID(), version: awaiting.version, currentVersion: awaiting.currentVersion,
+      choice: 'PROPOSED'
+    }, admin);
+    expect(verified.flags.find((item) => item.id === media.id)).toMatchObject({
+      status: 'VERIFIED', origin: 'HUMAN', finalValue: gallery
+    });
+    expect((await db.warehouse.findUnique({ where: { id: whid } })).media).toEqual(gallery);
+
+    await seed({ ...gallery, images: [] });
+    const history = await service.detail(run.id, whid, admin);
+    expect(context(history)).toMatchObject({ value: gallery, context_hash: context(review).context_hash });
+    const page = await service.list('inbox', { stage: 'ASSIGNED', reviewerEmail: admin.email });
+    expect(context(page.warehouses[0]).value).toEqual(gallery);
+  });
+
+  test.each(['gallery changed', 'gallery restored', 'revision changed'])(
+    '%s rejects an outdated draft atomically; reloading permits assignment without another AI run', async (change) => {
+      await seed(gallery);
+      const { run, review } = await evaluated();
+      const oldBody = approval(review, { human: [flag(review)] });
+      if (change !== 'revision changed') await seed({ ...gallery, images: [] });
+      if (change === 'gallery restored') await seed(gallery);
+      if (change === 'revision changed') await db.warehouseFieldVersion.update({
+        where: { warehouseId_fieldKey: { warehouseId: whid, fieldKey: 'media' } },
+        data: { version: { increment: 1 } }
+      });
+      const before = await repository.item(run.id, whid);
+      const events = await repository.events(run.id, whid);
+      const warehouse = await db.warehouse.findUnique({ where: { id: whid } });
+      await expect(confirm(run, oldBody)).rejects.toMatchObject({ status: 409, code: 'QA_CONTEXT_CHANGED' });
+      expect(await repository.item(run.id, whid)).toEqual(before);
+      expect(await repository.events(run.id, whid)).toEqual(events);
+      expect(await db.warehouseFieldReview.count()).toBe(0);
+      expect(await db.warehouseQaRun.count()).toBe(1);
+      expect(await db.warehouse.findUnique({ where: { id: whid } })).toEqual(warehouse);
+      const fresh = await service.detail(run.id, whid, admin);
+      expect(context(fresh).context_hash).not.toBe(context(review).context_hash);
+      expect(context(fresh).value).toEqual(warehouse.media);
+      const saved = await confirm(run, approval(fresh, { human: [flag(fresh)] }));
+      expect(saved.stage).toBe('ASSIGNED');
+      expect(await db.warehouseQaRun.count()).toBe(1);
+    }
+  );
+
+  test.each([
+    ['missing context', { context_hash: undefined }, 'QA_INVALID_REVIEW'],
+    ['forged context', { context_hash: '0'.repeat(64) }, 'QA_CONTEXT_CHANGED'],
+    ['AI miss attribution', { missed_rule_id: 'F.CLEAR_HEIGHT' }, 'QA_INVALID_REVIEW']
+  ])('%s cannot create a media flag or partial decisions', async (_label, changes, code) => {
+    const { run, review } = await evaluated();
+    const before = await repository.item(run.id, whid);
+    await expect(confirm(run, approval(review, { human: [flag(review, changes)] }))).rejects.toMatchObject({ code });
+    expect(await repository.item(run.id, whid)).toEqual(before);
+    expect(await db.warehouseFieldReview.count()).toBe(0);
+    expect((await repository.events(run.id, whid)).filter((event) => event.action === 'CONFIRM')).toHaveLength(0);
+  });
+});
+
 test('approved AI/human flags enter the ordinary employee workflow atomically and retain origin after response/verification', async () => {
   const { run, review } = await evaluated();
   expect(review.assignment.assignees.some((person) => person.id === 2)).toBe(true);

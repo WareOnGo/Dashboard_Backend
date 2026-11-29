@@ -8,6 +8,7 @@ const { candidateComment } = require('./reviewComments');
 const { requireEligible } = require('./eligibility');
 const { execution, executionHash } = require('./execution');
 const { freshness, changedFields } = require('./freshness');
+const { contextFields, savedContextFields } = require('./reviewContext');
 
 const actorFor = (user) => ({
   id: String(user.id || user.email),
@@ -24,6 +25,7 @@ const describe = (run) => ({
 });
 const resultFor = (item) => ({
   ...item.result,
+  manual_fields: savedContextFields(item.result),
   eligible_for_review: !exclusion(item.snapshot),
   scope_exclusion: exclusion(item.snapshot),
   candidates: item.result.candidates.map((candidate) => ({
@@ -224,6 +226,9 @@ class QaService {
     const run = await this.repository.run(id);
     return {
       ...resultFor(item),
+      manual_fields: item.result.stage === 'AI_REVIEW'
+        ? contextFields(whid, assignment)
+        : savedContextFields(item.result),
       events,
       assignment,
       execution_current: run?.metadata.execution_hash === executionHash
@@ -470,7 +475,10 @@ class QaService {
           version: item.result.version + 1,
           last_modified_at: new Date().toISOString()
         }
-      : applyDecision(clone(item.result), 'confirm', body, actor, { assignees: setup.assignees || [] });
+      : applyDecision(clone(item.result), 'confirm', body, actor, {
+          assignees: setup.assignees || [],
+          manualFields: contextFields(whid, setup)
+        });
     const state = freshness(item.snapshot, current, updated);
     if (!state.current) {
       updated.stage = 'STALE';

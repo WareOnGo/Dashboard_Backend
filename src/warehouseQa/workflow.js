@@ -18,9 +18,22 @@ function adjudicate(candidate, body, stamp) {
   });
 }
 
-function humanFlag(row, body, stamp, version = 0) {
-  if (!registry[body.field_key] || !Object.hasOwn(row.fields, body.field_key))
+function humanFlag(row, body, stamp, version = 0, manualFields = []) {
+  const context = manualFields.find((field) => field.key === body.field_key);
+  const field = registry[body.field_key] || context;
+  if (!field || (!context && !Object.hasOwn(row.fields, body.field_key)))
     invalid('Column is not in this snapshot.');
+  if (context) {
+    if (!body.context_hash) invalid('Reload this review before flagging the media section.');
+    if (body.context_hash !== context.context_hash)
+      fail(
+        409,
+        'QA_CONTEXT_CHANGED',
+        'The media section changed while you were reviewing. Reload this review before assigning its media flag.'
+      );
+    if (body.missed_rule_id)
+      invalid('Media is not evaluated by this AI policy and cannot count as an AI miss.');
+  } else if (body.context_hash) invalid('This QA field does not accept a media context hash.');
   if (
     body.missed_rule_id &&
     !row.checks.some(
@@ -34,8 +47,13 @@ function humanFlag(row, body, stamp, version = 0) {
   return {
     ...stamp,
     field_key: body.field_key,
-    label: registry[body.field_key].label,
-    value: row.fields[body.field_key],
+    label: field.label,
+    value: context ? context.value : row.fields[body.field_key],
+    ...(context ? {
+      context_hash: context.context_hash,
+      context_version: context.version,
+      last_edited_by: context.lastEditedBy
+    } : {}),
     source: 'ADMIN',
     decision: 'APPROVED',
     admin_note: body.note,
@@ -49,7 +67,7 @@ function humanFlag(row, body, stamp, version = 0) {
 
 // A form confirmation is one warehouse transaction and one audit event. Require
 // every machine candidate so a stale or incomplete form cannot silently omit one.
-function applyReview(row, review, stamp) {
+function applyReview(row, review, stamp, manualFields) {
   const machine = row.candidates.filter((candidate) => candidate.source === 'MACHINE');
   const keys = [...review.machine, ...review.human].map((item) => item.field_key);
   if (new Set(keys).size !== keys.length) invalid('Review fields must be unique.');
@@ -69,14 +87,15 @@ function applyReview(row, review, stamp) {
       row,
       item,
       stamp,
-      (row.candidates.find((candidate) => candidate.field_key === item.field_key)?.version ?? -1) + 1
+      (row.candidates.find((candidate) => candidate.field_key === item.field_key)?.version ?? -1) + 1,
+      manualFields
     )
   );
   row.candidates = [...machine, ...human];
   for (const item of human) delete row.clean_reviews[item.field_key];
 }
 
-function applyDecision(row, operation, body, actor, { assignees = [] } = {}) {
+function applyDecision(row, operation, body, actor, { assignees = [], manualFields = [] } = {}) {
   requireEligible(row);
   if (row.version !== body.expected_version) conflict('Review changed. Refresh before deciding.');
   if (row.stage !== 'AI_REVIEW') conflict('This adjudication is already confirmed.');
@@ -118,7 +137,7 @@ function applyDecision(row, operation, body, actor, { assignees = [] } = {}) {
     case 'confirm': {
       if (row.coverage.ai_status !== 'COMPLETED')
         conflict('Complete AI checks before confirming this warehouse.');
-      if (body.review) applyReview(row, body.review, stamp);
+      if (body.review) applyReview(row, body.review, stamp, manualFields);
       if (row.candidates.some((c) => c.decision === 'PENDING'))
         conflict('Approve or reject every proposed column before confirming.');
       const approved = row.candidates.filter((c) => c.decision === 'APPROVED');

@@ -114,12 +114,31 @@ test('both broker representations are excluded, while unavailability is not sile
   expect(exclusion(row(1, { isBroker: 'unknown' }))).toBeNull();
   expect(exclusion(row(1, { availabilityReview: { availability: 'No' } }))).toBeNull();
 });
+test('media context is accepted only by bulk confirmation and is a bounded hash, not client-supplied media', () => {
+  const body = {
+    request_id: require('node:crypto').randomUUID(), expected_version: 0,
+    review: { machine: [], human: [{ field_key: 'media', note: 'Check gallery.', context_hash: 'a'.repeat(64) }] }
+  };
+  expect(mutations.confirm.safeParse(body).success).toBe(true);
+  for (const context_hash of ['short', 'z'.repeat(64), 'a'.repeat(65)]) {
+    expect(mutations.confirm.safeParse({ ...body, review: { ...body.review,
+      human: [{ ...body.review.human[0], context_hash }]
+    } }).success).toBe(false);
+  }
+  expect(mutations.confirm.safeParse({ ...body, review: { ...body.review,
+    human: [{ ...body.review.human[0], value: { images: ['https://example.test/forged.jpg'] } }]
+  } }).success).toBe(false);
+  expect(() => action(result(row()), 'admin-flags', { field_key: 'media', note: 'Check gallery.' }))
+    .toThrow('Column is not in this snapshot.');
+});
+
 test('source projection omits personal contacts, addresses, media, embeddings and notes', () => {
   for (const field of [
     'contactPerson',
     'contactNumber',
     'address',
     'photos',
+    'media',
     'scoutNotes',
     'ownerCompanyName',
     'googleLocation'
