@@ -21,7 +21,6 @@ const { lastEditors } = require('./lastEditors');
 const { validateFormChanges } = require('../utils/formChanges');
 const WarehouseModel = require('../models/warehouseModel');
 const WarehouseService = require('../services/warehouseService');
-const { parseIdList } = require('../utils/warehouseSearchRanking');
 const { mimeKind, kinds: mediaKinds, warehouseMedia } = require('./media');
 const { registerWarehouseImages } = require('../models/imagePipelineRepository.cjs');
 const {
@@ -1076,12 +1075,10 @@ class FieldReviewService {
             coalesce(nullif(e."actorName", ''), e."actorEmail") AS name
           FROM "WarehouseFieldReviewEvent" e
           JOIN "WarehouseFieldReview" r ON r.id = e."reviewId"
+          JOIN "Warehouse" w ON w.id = r."warehouseId"
           WHERE e.action IN (${Prisma.join(REVIEW_ACTIONS)}) AND btrim(e."actorEmail") <> ''
             ${assigneeId ? Prisma.sql`AND r."assigneeId" = ${assigneeId}` : Prisma.empty}
-            ${access.uploadedBy ? Prisma.sql`AND EXISTS (
-              SELECT 1 FROM "Warehouse" w WHERE w.id = r."warehouseId"
-                AND lower(w."uploadedBy") = ${actor.email.trim().toLowerCase()}
-            )` : Prisma.empty}
+            ${access.uploadedBy ? Prisma.sql`AND lower(w."uploadedBy") = ${actor.email.trim().toLowerCase()}` : Prisma.empty}
           ORDER BY lower(btrim(e."actorEmail")), e."createdAt" DESC, e.id DESC
         ) people ORDER BY name, email`);
     }, { isolationLevel: 'RepeatableRead' });
@@ -1103,7 +1100,6 @@ class FieldReviewService {
       } : {} : {
         assigneeId: actor.id
       };
-      let ids;
       const accessWhere = warehouseScope(actor);
       const queueIds = (await tx.warehouseFieldReview.groupBy({
         by: ['warehouseId'], where: scope
@@ -1114,33 +1110,13 @@ class FieldReviewService {
       const filterOptions = await tx.warehouse.groupBy({
         by: ['state', 'city', 'warehouseType'], where: queueAccess
       });
-      const search = filters.search?.trim() || '';
-      const hasWarehouseFilters = Object.entries(filters).some(([key, value]) =>
-        key !== 'search' && value != null && value !== '');
-      if (search || hasWarehouseFilters || accessWhere.uploadedBy) {
-        const { where } = await new WarehouseService(new WarehouseModel(tx)).resolveSearch(filters, queueAccess);
-        ids = (await tx.warehouse.findMany({
-          where,
-          select: {
-            id: true
-          }
-        })).map(w => w.id);
-        // Deleted warehouses retain searchable history by explicit ID, but have
-        // no current attributes to match filters or establish own-entry access.
-        if (search && !hasWarehouseFilters && !accessWhere.uploadedBy) {
-          const whid = /^\d+$/.test(search) && Number(search) > 0 && Number(search) <= 2147483647 ? Number(search) : null;
-          const requestedIds = parseIdList(search)?.ids || (whid ? [whid] : []);
-          const assignedIds = new Set(queueIds);
-          ids = [...new Set([...ids, ...requestedIds.filter(id => assignedIds.has(id))])];
-        }
-      }
+      // History survives deletion, but every queue segment, count and search
+      // must refer to an existing warehouse. Direct review history stays readable.
+      const { where } = await new WarehouseService(new WarehouseModel(tx)).resolveSearch(filters, queueAccess);
+      const ids = (await tx.warehouse.findMany({ where, select: { id: true } })).map(w => w.id);
       const base = {
         ...scope,
-        ...(ids ? {
-          warehouseId: {
-            in: ids
-          }
-        } : {})
+        warehouseId: { in: ids }
       };
       const states = {
         current: {
@@ -1253,11 +1229,9 @@ class FieldReviewService {
   summaries(ids, user) {
     return this.db.$transaction(async tx => {
       const actor = await this.actor(tx, user);
-      if (!actor.capabilities[CAPS.WAREHOUSE_VIEW_ALL]) {
-        ids = (await tx.warehouse.findMany({
-          where: { AND: [warehouseScope(actor), { id: { in: ids } }] }, select: { id: true },
-        })).map(row => row.id);
-      }
+      ids = (await tx.warehouse.findMany({
+        where: { AND: [warehouseScope(actor), { id: { in: ids } }] }, select: { id: true },
+      })).map(row => row.id);
       const reviews = await tx.warehouseFieldReview.findMany({
         where: {
           warehouseId: {

@@ -91,7 +91,7 @@ class QaService {
 
   async runs() {
     const runs = (await this.repository.runs()).filter((run) => run.warehouse_count > 0).map(describe);
-    const stats = await this.repository.reviewStats();
+    const stats = await this.repository.reviewStats(this.queueOptions());
     return [
       {
         id: 'inbox',
@@ -105,7 +105,7 @@ class QaService {
   }
 
   async summary(filters = {}) {
-    const stats = await this.repository.reviewStats(filters);
+    const stats = await this.repository.reviewStats(this.queueOptions(filters));
     return {
       run_id: 'inbox',
       pending_warehouses: stats.warehouses,
@@ -173,13 +173,19 @@ class QaService {
   async reviewers(id) {
     if (id !== 'inbox' && !(await this.repository.run(id)))
       fail(404, 'QA_RUN_NOT_FOUND', 'QA run not found.');
-    return this.repository.reviewers({ runId: id });
+    return this.repository.reviewers(this.queueOptions({ runId: id }));
+  }
+
+  queueOptions(options = {}) {
+    // Native handoff shares the warehouse database. Pilot/separate-source QA
+    // must not mistake the absence of a local Warehouse row for source deletion.
+    return { ...options, existingWarehousesOnly: this.handoffMode === 'field-review' };
   }
 
   async list(id, query = {}) {
     if (id !== 'inbox' && !(await this.repository.run(id)))
       fail(404, 'QA_RUN_NOT_FOUND', 'QA run not found.');
-    const options = { page: 1, limit: 20, stage: 'AI_REVIEW', search: '', ...query, runId: id };
+    const options = this.queueOptions({ page: 1, limit: 20, stage: 'AI_REVIEW', search: '', ...query, runId: id });
     const [items, stats] = await Promise.all([
       this.repository.reviewPage(options),
       this.repository.reviewStats(options)
@@ -236,7 +242,7 @@ class QaService {
   }
 
   async export(id) {
-    const stats = await this.repository.reviewStats({ runId: id, stage: 'all', scopeOnly: false });
+    const stats = await this.repository.reviewStats(this.queueOptions({ runId: id, stage: 'all', scopeOnly: false }));
     if (stats.total > 1000)
       fail(413, 'QA_EXPORT_TOO_LARGE', 'Export an individual QA run to keep the download bounded.');
     const data = await this.list(id, { stage: 'all', limit: 1000, scopeOnly: false });

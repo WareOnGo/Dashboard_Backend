@@ -74,8 +74,11 @@ class QaRepository {
     return this.db.$queryRaw`SELECT * FROM "WarehouseQaItem" WHERE result IS NOT NULL
       AND ${eligibleSnapshot()} AND result->>'stage'='AI_REVIEW' ORDER BY "createdAt" DESC,"warehouseId" LIMIT 1000`;
   }
-  reviewWhere({ runId = 'inbox', stage = 'AI_REVIEW', search = '', scopeOnly = true, reviewerEmail } = {}) {
+  reviewWhere({ runId = 'inbox', stage = 'AI_REVIEW', search = '', scopeOnly = true, reviewerEmail, existingWarehousesOnly = false } = {}) {
     const conditions = [Prisma.sql`result IS NOT NULL`];
+    if (existingWarehousesOnly) conditions.push(Prisma.sql`EXISTS (
+      SELECT 1 FROM "Warehouse" w WHERE w.id = "WarehouseQaItem"."warehouseId"
+    )`);
     if (scopeOnly) conditions.push(eligibleSnapshot());
     if (runId !== 'inbox') conditions.push(Prisma.sql`"runId"=${runId}`);
     if (stage !== 'all') conditions.push(Prisma.sql`result->>'stage'=${stage}`);
@@ -98,7 +101,7 @@ class QaRepository {
     }
     return Prisma.join(conditions, ' AND ');
   }
-  async reviewers({ runId = 'inbox' } = {}) {
+  async reviewers({ runId = 'inbox', existingWarehousesOnly = false } = {}) {
     return this.db.$queryRaw(Prisma.sql`
       SELECT email, name FROM (
         SELECT DISTINCT ON (lower(btrim(e.actor->>'email')))
@@ -107,6 +110,7 @@ class QaRepository {
         FROM "WarehouseQaEvent" e
         JOIN "WarehouseQaItem" i ON i."runId" = e."runId" AND i."warehouseId" = e."warehouseId"
         WHERE i.result IS NOT NULL AND ${eligibleSnapshot(Prisma.sql`i.snapshot`)}
+          ${existingWarehousesOnly ? Prisma.sql`AND EXISTS (SELECT 1 FROM "Warehouse" w WHERE w.id = i."warehouseId")` : Prisma.empty}
           AND e.action IN (${Prisma.join(REVIEW_ACTIONS)}) AND coalesce(btrim(e.actor->>'email'), '') <> ''
           ${runId !== 'inbox' ? Prisma.sql`AND i."runId" = ${runId}` : Prisma.empty}
         ORDER BY lower(btrim(e.actor->>'email')), e."createdAt" DESC, e.id DESC

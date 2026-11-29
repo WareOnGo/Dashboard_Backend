@@ -10,6 +10,7 @@ const { QaSource } = require('../../src/warehouseQa/source');
 const { QaService } = require('../../src/warehouseQa/service');
 const { result } = require('../fixtures/warehouseQa');
 const { completePptForm } = require('../fixtures/pptForm');
+const { cleanup } = require('../../scripts/cleanupDeletedWarehouseReviews');
 
 const schema = 'behavior_qa_' + randomBytes(8).toString('hex');
 const base = testDatabaseUrl(process.env.TEST_DATABASE_URL);
@@ -122,6 +123,108 @@ function approval(review, { human = [], approve = [power], assigneeId = 2 } = {}
   };
 }
 const confirm = (run, body, actor = admin) => service.mutate(run.id, whid, 'confirm', body, actor);
+
+describe('deleted warehouse review cleanup', () => {
+  const options = { warehouseIds: [whid], actorEmail: admin.email, runBy: 'Raghav' };
+  async function removeSource() {
+    await db.warehouse.delete({ where: { id: whid } });
+    await db.auditLog.create({ data: {
+      entity: 'warehouse', entityId: String(whid), action: 'DELETE', userEmail: admin.email
+    } });
+  }
+  async function bothReviews() {
+    const evaluatedRow = await evaluated();
+    const manual = await fieldReviews.create({
+      requestId: randomUUID(), warehouseId: whid, assigneeId: 2,
+      fields: [{ key: 'clearHeightFt', comment: 'Preserve this manual review note.' }]
+    }, admin);
+    return { ...evaluatedRow, manual };
+  }
+
+  test('native AI lists and counts hide deletion immediately, while direct snapshots remain available', async () => {
+    const { run, review } = await evaluated();
+    expect((await service.summary()).pending_reviews).toBe(1);
+    await service.mutate(run.id, whid, 'decision', {
+      request_id: randomUUID(), expected_version: review.version,
+      field_key: review.candidates[0].field_key, decision: 'APPROVED', note: 'Recorded decision.'
+    }, admin);
+    expect(await service.reviewers('inbox')).toHaveLength(1);
+    await removeSource();
+    for (const id of ['inbox', run.id]) {
+      for (const stage of ['AI_REVIEW', 'all']) {
+        const page = await service.list(id, { stage, search: String(whid) });
+        expect(page.warehouses).toEqual([]);
+        expect(page).toMatchObject({ total: 0, flagged_columns: 0 });
+      }
+      expect(await service.reviewers(id)).toEqual([]);
+    }
+    expect(await service.summary()).toMatchObject({ pending_reviews: 0, pending_warehouses: 0, flagged_columns: 0 });
+    expect((await service.runs())[0].warehouse_count).toBe(0);
+    expect(await service.detail(run.id, whid, admin)).toMatchObject({
+      snapshot_id: review.snapshot_id, assignment: { unavailable: true }
+    });
+  });
+
+  test('dry-run makes no changes; apply preserves evidence and records one cleanup audit per WHID; repeat is a no-op', async () => {
+    const { run, manual } = await bothReviews();
+    await removeSource();
+    const before = await repository.item(run.id, whid);
+    const flagBefore = await db.warehouseFieldFlag.findUnique({ where: { id: manual.flags[0].id } });
+    expect((await cleanup(db, options)).changed[0]).toMatchObject({ warehouse_id: whid, cancelled_flags: 1 });
+    expect(await repository.item(run.id, whid)).toEqual(before);
+    expect(await db.warehouseFieldFlag.findUnique({ where: { id: flagBefore.id } })).toEqual(flagBefore);
+    const applied = await cleanup(db, { ...options, apply: true });
+    expect(applied.changed).toHaveLength(1);
+    const after = await repository.item(run.id, whid);
+    expect(after.snapshot).toEqual(before.snapshot);
+    expect(after.result.candidates).toEqual(before.result.candidates);
+    expect(after.result.checks).toEqual(before.result.checks);
+    expect(after.result).toMatchObject({ stage: 'STALE', staleness: { reason: 'SOURCE_DELETED' } });
+    const flag = await db.warehouseFieldFlag.findUnique({ where: { id: flagBefore.id } });
+    expect(flag).toMatchObject({ status: 'CANCELLED', decision: 'CANCELLED',
+      comment: flagBefore.comment, originalValue: flagBefore.originalValue, version: flagBefore.version + 1 });
+    expect((await db.warehouseFieldReview.findUnique({ where: { id: manual.id } })).closedAt).not.toBeNull();
+    expect((await fieldReviews.detail(manual.id, admin)).deleted).toBe(true);
+    const audits = await db.auditLog.findMany({ where: { action: 'REVIEW_CLEANUP' } });
+    expect(audits).toHaveLength(1);
+    expect(audits[0]).toMatchObject({ entityId: String(whid), userEmail: admin.email,
+      metadata: { scope: 'PER_WHID', runBy: 'Raghav', warehouse_writes: 0 } });
+    expect((await repository.events(run.id, whid)).filter(event => event.action === 'WAREHOUSE_DELETED')).toHaveLength(1);
+    expect(await db.warehouseFieldReviewEvent.count({ where: { action: 'WAREHOUSE_DELETED' } })).toBe(1);
+    expect((await cleanup(db, { ...options, apply: true })).changed).toEqual([]);
+    expect(await db.auditLog.count({ where: { action: 'REVIEW_CLEANUP' } })).toBe(1);
+    expect(await db.warehouse.count()).toBe(0);
+  });
+
+  test.each(['live source', 'no deletion audit', 'inactive admin', 'queued QA'])(
+    '%s prevents cleanup', async condition => {
+      const { run, manual } = await bothReviews();
+      if (condition !== 'live source') await removeSource();
+      if (condition === 'no deletion audit') await db.auditLog.deleteMany();
+      if (condition === 'inactive admin') await db.verifiedNumber.update({ where: { id: 1 }, data: { is_active: false } });
+      if (condition === 'queued QA') await db.warehouseQaItem.update({ where: {
+        runId_warehouseId: { runId: run.id, warehouseId: whid }
+      }, data: { status: 'QUEUED' } });
+      const before = await repository.item(run.id, whid);
+      await expect(cleanup(db, { ...options, apply: true })).rejects.toThrow();
+      expect(await repository.item(run.id, whid)).toEqual(before);
+      expect((await db.warehouseFieldReview.findUnique({ where: { id: manual.id } })).closedAt).toBeNull();
+      expect(await db.auditLog.count({ where: { action: 'REVIEW_CLEANUP' } })).toBe(0);
+    }
+  );
+
+  test('a failure on another requested WHID rolls back the whole cleanup and its audit trail', async () => {
+    const { run, manual } = await bothReviews();
+    await removeSource();
+    const before = await repository.item(run.id, whid);
+    await expect(cleanup(db, { ...options, warehouseIds: [whid, whid + 1], apply: true }))
+      .rejects.toThrow('DELETION_AUDIT_REQUIRED');
+    expect(await repository.item(run.id, whid)).toEqual(before);
+    expect((await db.warehouseFieldReview.findUnique({ where: { id: manual.id } })).closedAt).toBeNull();
+    expect(await db.auditLog.count({ where: { action: 'REVIEW_CLEANUP' } })).toBe(0);
+    expect(await db.warehouseFieldReviewEvent.count({ where: { action: 'WAREHOUSE_DELETED' } })).toBe(0);
+  });
+});
 
 describe('admin media flags from AI review', () => {
   const gallery = {
@@ -330,7 +433,7 @@ test.each(['power value', 'power revision', 'cross-field dependency', 'RCC', 'BT
     expect(await db.warehouseFieldReview.count()).toBe(0);
     const saved = await repository.item(run.id, whid);
     expect(saved.result.stage).toBe('STALE');
-    expect((await service.list('inbox', { stage: 'STALE', reviewerEmail: admin.email })).total).toBe(1);
+    expect((await service.list('inbox', { stage: 'STALE', reviewerEmail: admin.email })).total).toBe(change === 'deleted' ? 0 : 1);
     expect((await service.list('inbox', { stage: 'STALE', reviewerEmail: employee.email })).total).toBe(0);
     expect(saved.result.handoff).toBeNull();
     expect(saved.snapshot).toEqual(expect.objectContaining({ snapshot_id: review.snapshot_id }));

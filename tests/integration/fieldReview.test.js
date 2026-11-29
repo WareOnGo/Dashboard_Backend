@@ -955,7 +955,7 @@ test('ordinary warehouse edits record the actor and invalidate pending compariso
     source: 'Warehouse edit'
   });
 });
-test('deleted warehouses retain searchable review history and reject writes', async () => {
+test('deleted warehouses retain direct history but disappear from every queue, search and summary', async () => {
   const r = await create();
   await db.warehouse.delete({
     where: {
@@ -966,10 +966,18 @@ test('deleted warehouses retain searchable review history and reject writes', as
     deleted: true,
     warehouse: null
   });
-  expect((await service.list(employee, {
-    search: '4821'
-  })).data).toHaveLength(1);
-  expect((await service.list(employee, { search: '4821, 9999' })).data).toHaveLength(1);
+  for (const user of [admin, employee]) {
+    for (const view of user === admin ? ['current', 'employee', 'verify', 'previous', 'all'] : ['current', 'previous']) {
+      const page = await service.list(user, { view });
+      expect(page.data).toEqual([]);
+      expect(Object.values(page.counts).every(count => count === 0)).toBe(true);
+      expect(page.pagination.total).toBe(0);
+    }
+    expect(await service.summaries([4821], user)).toEqual([]);
+  }
+  expect(await service.reviewers(admin)).toEqual([]);
+  expect((await service.list(employee, { search: '4821' })).data).toHaveLength(0);
+  expect((await service.list(employee, { search: '4821, 9999' })).data).toHaveLength(0);
   expect((await service.list(employee, { search: '4821', city: 'Bhiwandi' })).data).toHaveLength(0);
   await expect(submit(r)).rejects.toMatchObject({
     code: 'WAREHOUSE_NOT_FOUND'
