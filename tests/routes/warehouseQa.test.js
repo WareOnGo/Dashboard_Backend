@@ -45,6 +45,20 @@ test('all review data requires a freshly authorized admin', async () => {
   expect(service.runs).toHaveBeenCalledTimes(1);
 });
 
+test('historical exports remain admin-only and queue callers cannot override deletion filtering', async () => {
+  const path = root + '/runs/inbox/export';
+  await request(app).get(path).expect(401);
+  await request(app).get(path).set('X-AI-QA-Token', 'fixture-cron-secret-with-at-least-32-characters').expect(401);
+  await auth(request(app).get(path)).expect(200);
+  expect(service.export).toHaveBeenCalledTimes(1);
+  for (const query of [{ existingWarehousesOnly: false }, { scopeOnly: false }])
+    await auth(request(app).get(root + '/runs/inbox/warehouses')).query(query).expect(400);
+  expect(service.list).not.toHaveBeenCalled();
+  prisma.verifiedNumber.findFirst.mockResolvedValue(active({ adminAccess: false, reviewerAccess: true }));
+  await auth(request(app).get(path)).expect(403);
+  expect(service.export).toHaveBeenCalledTimes(1);
+});
+
 test('previous evaluations use the same authenticated paginated queue contract', async () => {
   await auth(request(app).get(root + '/runs/inbox/warehouses'))
     .query({ stage: 'SUPERSEDED' })

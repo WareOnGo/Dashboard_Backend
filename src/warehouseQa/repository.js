@@ -152,6 +152,13 @@ class QaRepository {
     if (!rows.length) fail(404, 'QA_ITEM_NOT_FOUND', 'Warehouse is not in this QA run.');
     return rows[0];
   }
+  async sourceExists(warehouseId, lock = false) {
+    // Only native handoff uses this shared-database check. Hold a short key lock
+    // while saving an evaluation so a concurrent DELETE cannot pass that check.
+    const rows = await this.db.$queryRaw(Prisma.sql`SELECT id FROM "Warehouse" WHERE id=${warehouseId}
+      ${lock ? Prisma.sql`FOR KEY SHARE` : Prisma.empty}`);
+    return rows.length > 0;
+  }
   async insertRun(id, requestHash, actor, metadata) {
     await this.db
       .$executeRaw`INSERT INTO "WarehouseQaRun" (id,"requestHash",actor,metadata) VALUES (${id},${requestHash},${json(actor)}::jsonb,${json(metadata)}::jsonb)`;
@@ -298,10 +305,11 @@ class QaRepository {
       WHERE "runId"=${item.runId} AND "warehouseId"=${item.warehouseId} AND "leaseToken"=${item.leaseToken}`;
     return count === 1;
   }
-  async skip(item) {
-    // Scope changes can exclude work queued by an older policy. Preserve any
-    // historical result/artifact, and fence this update with the worker lease.
+  async skip(item, result = item.result) {
+    // Preserve historical evidence, allowing source deletion to retire the saved
+    // review as well. The lease fences both this update and its audit event.
     const count = await this.db.$executeRaw`UPDATE "WarehouseQaItem" SET status='SKIPPED',error=NULL,
+      result=coalesce(${result ? json(result) : null}::jsonb,result),
       "leaseToken"=NULL,"leaseUntil"=NULL,"updatedAt"=now()
       WHERE "runId"=${item.runId} AND "warehouseId"=${item.warehouseId} AND "leaseToken"=${item.leaseToken}`;
     return count === 1;

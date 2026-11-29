@@ -3,39 +3,49 @@ const { MODEL, TIMEOUT_MS } = require('./inference');
 const { QaError } = require('./common');
 const { exclusion } = require('./eligibility');
 const { executionHash, blockedResult } = require('./execution');
+const { deletedSourceResult } = require('./sourceDeletion');
 const MAX_ATTEMPTS = 3;
 
 class QaWorker {
-  constructor({ repository, inference, logger = console, runBy = 'Raghav' }) {
+  constructor({ repository, inference, logger = console, runBy = 'Raghav', handoffMode = 'staged' }) {
     this.repository = repository;
     this.inference = inference;
     this.logger = logger;
     this.runBy = runBy;
+    this.nativeHandoff = handoffMode === 'field-review';
     this.active = null;
     this.timer = null;
     this.stopping = false;
   }
 
+  async skip(repo, item, reason) {
+    const result = reason === 'SOURCE_DELETED'
+      ? deletedSourceResult(item.result, 'qa-engine')
+      : item.result;
+    if (!(await repo.skip(item, result))) return;
+    await repo.event({
+      runId: item.runId,
+      warehouseId: item.warehouseId,
+      actor: { id: 'qa-engine', name: 'Warehouse QA engine' },
+      action: 'QA_SKIPPED',
+      payload: {
+        scope: 'PER_WHID',
+        reason,
+        previous_status: item.status,
+        previous_error: item.error,
+        runBy: this.runBy,
+        snapshot_id: item.snapshot.snapshot_id,
+        profile_hash: engine.profileHash,
+        warehouse_writes: 0
+      }
+    });
+  }
+
   async process(item) {
-    const reason = exclusion(item.snapshot);
+    const reason = exclusion(item.snapshot) ||
+      (this.nativeHandoff && !(await this.repository.sourceExists(item.warehouseId)) ? 'SOURCE_DELETED' : null);
     if (reason) {
-      await this.repository.transaction(async (repo) => {
-        if (!(await repo.skip(item))) return;
-        await repo.event({
-          runId: item.runId,
-          warehouseId: item.warehouseId,
-          actor: { id: 'qa-engine', name: 'Warehouse QA engine' },
-          action: 'QA_SKIPPED',
-          payload: {
-            scope: 'PER_WHID',
-            reason,
-            runBy: this.runBy,
-            snapshot_id: item.snapshot.snapshot_id,
-            profile_hash: engine.profileHash,
-            warehouse_writes: 0
-          }
-        });
-      });
+      await this.repository.transaction((repo) => this.skip(repo, item, reason));
       return;
     }
     let outcome;
@@ -68,6 +78,12 @@ class QaWorker {
     }
     await this.repository.transaction(async (repo) => {
       await repo.lock('qa-warehouse-review:' + item.warehouseId);
+      // Never hold database locks across inference. Recheck afterward under a
+      // short row lock, including failures that would otherwise schedule retries.
+      if (this.nativeHandoff && !(await repo.sourceExists(item.warehouseId, true))) {
+        await this.skip(repo, item, 'SOURCE_DELETED');
+        return;
+      }
       if (outcome.result) outcome.result.version = item.result ? item.result.version + 1 : 0;
       if (!(await repo.finish(item, outcome))) return;
       await repo.event({

@@ -186,6 +186,10 @@ class QaService {
     if (id !== 'inbox' && !(await this.repository.run(id)))
       fail(404, 'QA_RUN_NOT_FOUND', 'QA run not found.');
     const options = this.queueOptions({ page: 1, limit: 20, stage: 'AI_REVIEW', search: '', ...query, runId: id });
+    return this.reviewPage(options);
+  }
+
+  async reviewPage(options) {
     const [items, stats] = await Promise.all([
       this.repository.reviewPage(options),
       this.repository.reviewStats(options)
@@ -242,10 +246,13 @@ class QaService {
   }
 
   async export(id) {
-    const stats = await this.repository.reviewStats(this.queueOptions({ runId: id, stage: 'all', scopeOnly: false }));
-    if (stats.total > 1000)
+    if (id !== 'inbox' && !(await this.repository.run(id)))
+      fail(404, 'QA_RUN_NOT_FOUND', 'QA run not found.');
+    // Historical exports retain deleted/out-of-scope sources. Do not reuse the
+    // operational queue's existence filter. Fetch one extra to detect overflow.
+    const data = await this.reviewPage({ runId: id, stage: 'all', page: 1, limit: 1001, scopeOnly: false });
+    if (data.total > 1000 || data.warehouses.length > 1000)
       fail(413, 'QA_EXPORT_TOO_LARGE', 'Export an individual QA run to keep the download bounded.');
-    const data = await this.list(id, { stage: 'all', limit: 1000, scopeOnly: false });
     const events = await this.repository.eventsForRuns([
       ...new Set(data.warehouses.map((row) => row.run_id))
     ]);
@@ -257,6 +264,7 @@ class QaService {
     }
     return {
       ...data,
+      limit: 1000,
       exported_at: new Date().toISOString(),
       profile: engine.profile,
       warehouses: data.warehouses.map((row) => ({
@@ -544,6 +552,10 @@ class QaService {
           fail(409, 'QA_IDEMPOTENCY_CONFLICT', 'Request ID was already used for a different operation.');
         return prior.response;
       }
+      // Match worker finalization before taking item/warehouse row locks. An
+      // older confirmation must not hold an item that supersession needs while
+      // waiting for the worker's warehouse lock.
+      await repo.lock('qa-warehouse-review:' + whid);
       const item = await repo.item(runId, whid, true);
       requireEligible(item.snapshot);
       if (!item.result || ['QUEUED', 'RUNNING'].includes(item.status))

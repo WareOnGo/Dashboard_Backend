@@ -58,7 +58,7 @@ async function main() {
   }
   // Saved QA evidence deliberately survives deletion; its neighbor stays usable.
   await db.warehouse.delete({ where: { id: 4822 } });
-  worker = new QaWorker({ repository, inference: {
+  worker = new QaWorker({ repository, handoffMode: 'field-review', inference: {
     evaluate: async snapshot => ({ result: result(snapshot) })
   } });
   // No timer or cron: the admin UI must drive subsequent manual batches.

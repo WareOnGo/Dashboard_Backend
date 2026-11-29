@@ -47,7 +47,7 @@ function getService({ fieldReviews = null } = {}) {
   const source = new QaSource({ repository, sourceDb: () => database.getClient(), mode: sourceMode });
   const inference = new QaInference({ repository, apiKey: () => process.env.OPENAI_API_KEY });
   const runBy = process.env.AI_QA_RUN_BY || 'Raghav';
-  const worker = new QaWorker({ repository, inference, runBy });
+  const worker = new QaWorker({ repository, inference, runBy, handoffMode: mode });
   const service = new QaService({
     repository,
     source,

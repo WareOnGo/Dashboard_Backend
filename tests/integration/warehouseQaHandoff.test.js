@@ -8,6 +8,7 @@ const { FieldReviewService } = require('../../src/fieldReview/service');
 const { QaRepository } = require('../../src/warehouseQa/repository');
 const { QaSource } = require('../../src/warehouseQa/source');
 const { QaService } = require('../../src/warehouseQa/service');
+const { QaWorker } = require('../../src/warehouseQa/worker');
 const { result } = require('../fixtures/warehouseQa');
 const { completePptForm } = require('../fixtures/pptForm');
 const { cleanup } = require('../../scripts/cleanupDeletedWarehouseReviews');
@@ -126,6 +127,9 @@ const confirm = (run, body, actor = admin) => service.mutate(run.id, whid, 'conf
 
 describe('deleted warehouse review cleanup', () => {
   const options = { warehouseIds: [whid], actorEmail: admin.email, runBy: 'Raghav' };
+  const queue = () => service.create({ request_id: randomUUID(), warehouse_ids: [whid],
+    mode: 'BACKFILL', model: 'gpt-6.2-sol' }, admin);
+  const workerFor = (inference) => new QaWorker({ repository, inference, handoffMode: 'field-review' });
   async function removeSource() {
     await db.warehouse.delete({ where: { id: whid } });
     await db.auditLog.create({ data: {
@@ -163,6 +167,267 @@ describe('deleted warehouse review cleanup', () => {
     expect(await service.detail(run.id, whid, admin)).toMatchObject({
       snapshot_id: review.snapshot_id, assignment: { unavailable: true }
     });
+  });
+
+  test('historical exports retain deleted snapshots and events before and after cleanup', async () => {
+    const { run, review } = await evaluated();
+    await service.mutate(run.id, whid, 'decision', {
+      request_id: randomUUID(), expected_version: review.version,
+      field_key: review.candidates[0].field_key, decision: 'APPROVED', note: 'Keep this historical note.'
+    }, admin);
+    await removeSource();
+    for (const id of [run.id, 'inbox']) {
+      const exported = await service.export(id);
+      expect(exported).toMatchObject({ total: 1, page: 1, limit: 1000 });
+      expect(exported.warehouses[0]).toMatchObject({ warehouse_id: whid, snapshot_id: review.snapshot_id });
+      expect(exported.warehouses[0].candidates[0].admin_note).toBe('Keep this historical note.');
+      expect(exported.warehouses[0].events.some(event => event.action === 'DECISION')).toBe(true);
+      expect((await service.list(id, { stage: 'all' })).total).toBe(0);
+    }
+    await cleanup(db, { ...options, apply: true });
+    const exported = await service.export(run.id);
+    expect(exported.warehouses[0]).toMatchObject({ stage: 'STALE', fields: review.fields });
+    expect(exported.warehouses[0].events.some(event => event.action === 'WAREHOUSE_DELETED')).toBe(true);
+    await expect(service.export('missing-run')).rejects.toMatchObject({ code: 'QA_RUN_NOT_FOUND' });
+  });
+
+  test('deleted history still counts toward the export limit instead of returning a truncated archive', async () => {
+    const { run } = await evaluated();
+    await removeSource();
+    await db.$executeRaw`INSERT INTO "WarehouseQaItem" ("runId", "warehouseId", status, snapshot, result)
+      SELECT i."runId", n, i.status, jsonb_set(i.snapshot, '{warehouse_id}', to_jsonb(n)),
+        jsonb_set(i.result, '{warehouse_id}', to_jsonb(n))
+      FROM "WarehouseQaItem" i CROSS JOIN generate_series(1, 999) n WHERE i."runId"=${run.id}`;
+    expect((await service.list(run.id, { stage: 'all' })).total).toBe(0);
+    const exported = await service.export(run.id);
+    expect(exported.total).toBe(1000);
+    expect(exported.warehouses).toHaveLength(1000);
+    await db.$executeRaw`INSERT INTO "WarehouseQaItem" ("runId", "warehouseId", status, snapshot, result)
+      SELECT "runId", 1000, status, jsonb_set(snapshot, '{warehouse_id}', '1000'::jsonb),
+        jsonb_set(result, '{warehouse_id}', '1000'::jsonb)
+      FROM "WarehouseQaItem" WHERE "runId"=${run.id} AND "warehouseId"=${whid}`;
+    for (const id of [run.id, 'inbox'])
+      await expect(service.export(id)).rejects.toMatchObject({ status: 413, code: 'QA_EXPORT_TOO_LARGE' });
+  });
+
+  test.each(['AI_REVIEW', 'STALE'])('cleanup retires failed %s work without losing its error evidence', async stage => {
+    const { run } = await evaluated();
+    const before = await repository.item(run.id, whid);
+    const saved = { ...before.result, stage, ...(stage === 'STALE'
+      ? { staleness: { current: false, reason: 'SOURCE_DELETED', changed_fields: [] } } : {}) };
+    await db.warehouseQaItem.update({ where: { runId_warehouseId: { runId: run.id, warehouseId: whid } },
+      data: { result: saved, status: 'FAILED', error: 'QA_OPENAI_HTTP_503', artifact: { evidence: 'preserved' } } });
+    await removeSource();
+    expect((await service.status(run.id)).status).toBe('PARTIAL');
+    await cleanup(db, { ...options, apply: true });
+    const after = await repository.item(run.id, whid);
+    expect(after).toMatchObject({ status: 'SKIPPED', error: null, snapshot: before.snapshot,
+      artifact: { evidence: 'preserved' }, result: { stage: 'STALE', candidates: before.result.candidates } });
+    expect(await service.status(run.id)).toMatchObject({ status: 'COMPLETED', counts: { FAILED: 0, SKIPPED: 1 } });
+    expect((await service.runs()).find(row => row.id === run.id).status).toBe('COMPLETED');
+    expect((await repository.queueHealth()).failed).toBe(0);
+    expect((await repository.events(run.id, whid)).find(event => event.action === 'WAREHOUSE_DELETED').payload)
+      .toMatchObject({ previous_status: 'FAILED', previous_error: 'QA_OPENAI_HTTP_503', previous_stage: stage });
+    expect((await cleanup(db, { ...options, apply: true })).changed).toEqual([]);
+  });
+
+  test.each(['before claim', 'after claim'])('deletion %s skips inference once and completes the batch', async timing => {
+    const run = await queue();
+    if (timing === 'before claim') await removeSource();
+    const item = await repository.claim();
+    if (timing === 'after claim') await removeSource();
+    const inference = { evaluate: jest.fn() };
+    const worker = workerFor(inference);
+    await worker.process(item);
+    await worker.process(item);
+    expect(inference.evaluate).not.toHaveBeenCalled();
+    expect(await repository.item(run.id, whid)).toMatchObject({ status: 'SKIPPED', result: null,
+      snapshot: item.snapshot, error: null, leaseToken: null, leaseUntil: null });
+    expect(await service.status(run.id)).toMatchObject({ status: 'COMPLETED', counts: { SKIPPED: 1, FAILED: 0 } });
+    expect((await service.list(run.id)).total).toBe(0);
+    const events = (await repository.events(run.id, whid)).filter(event => event.action === 'QA_SKIPPED');
+    expect(events).toHaveLength(1);
+    expect(events[0].payload).toMatchObject({ reason: 'SOURCE_DELETED', scope: 'PER_WHID', runBy: 'Raghav', warehouse_writes: 0 });
+  });
+
+  test.each(['success', 'retryable failure'])('deletion during inference prevents a late %s from creating work', async outcome => {
+    const run = await queue();
+    const item = await repository.claim();
+    const inference = { evaluate: jest.fn(async snapshot => {
+      // A real DELETE during the callback also proves no database lock is held across inference.
+      await removeSource();
+      if (outcome === 'retryable failure') throw new Error('simulated provider failure');
+      return { result: result(snapshot) };
+    }) };
+    await workerFor(inference).process(item);
+    expect(inference.evaluate).toHaveBeenCalledTimes(1);
+    expect(await repository.item(run.id, whid)).toMatchObject({ status: 'SKIPPED', result: null, error: null });
+    const events = await repository.events(run.id, whid);
+    expect(events.some(event => ['QA_EVALUATED', 'QA_RETRY_SCHEDULED', 'QA_EVALUATION_FAILED'].includes(event.action))).toBe(false);
+    expect(events.filter(event => event.action === 'QA_SKIPPED')).toHaveLength(1);
+    expect(await repository.claim()).toBeUndefined();
+  });
+
+  test('an expired worker cannot retire a replacement lease; deletion retains earlier retry evidence', async () => {
+    const { run } = await evaluated();
+    const before = await repository.item(run.id, whid);
+    await db.warehouseQaItem.update({ where: { runId_warehouseId: { runId: run.id, warehouseId: whid } },
+      data: { artifact: { evidence: 'prior response' } } });
+    await repository.requeue(run.id, whid, before.result);
+    const old = await repository.claim();
+    await db.$executeRaw`UPDATE "WarehouseQaItem" SET "leaseUntil"=now()-interval '1 second' WHERE "runId"=${run.id}`;
+    const replacement = await repository.claim();
+    await removeSource();
+    const inference = { evaluate: jest.fn() };
+    const worker = workerFor(inference);
+    await worker.process(old);
+    expect((await repository.item(run.id, whid)).leaseToken).toBe(replacement.leaseToken);
+    expect((await repository.events(run.id, whid)).filter(event => event.action === 'QA_SKIPPED')).toHaveLength(0);
+    await worker.process(replacement);
+    await worker.process(old);
+    const after = await repository.item(run.id, whid);
+    expect(after).toMatchObject({ status: 'SKIPPED', artifact: { evidence: 'prior response' }, snapshot: before.snapshot,
+      result: { stage: 'STALE', candidates: before.result.candidates, checks: before.result.checks,
+        version: before.result.version + 1, staleness: { reason: 'SOURCE_DELETED' } } });
+    expect((await repository.events(run.id, whid)).filter(event => event.action === 'QA_SKIPPED')).toHaveLength(1);
+    expect(inference.evaluate).not.toHaveBeenCalled();
+  });
+
+  test('source-check outages leave work recoverable instead of declaring a deletion', async () => {
+    const run = await queue();
+    const item = await repository.claim();
+    const inference = { evaluate: jest.fn() };
+    const check = jest.spyOn(repository, 'sourceExists').mockRejectedValueOnce(new Error('source unavailable'));
+    try { await expect(workerFor(inference).process(item)).rejects.toThrow('source unavailable'); }
+    finally { check.mockRestore(); }
+    expect(inference.evaluate).not.toHaveBeenCalled();
+    expect((await repository.item(run.id, whid)).status).toBe('RUNNING');
+    expect((await repository.events(run.id, whid)).some(event => event.action === 'QA_SKIPPED')).toBe(false);
+  });
+
+  test('a skip and its review retirement roll back together if the audit write fails', async () => {
+    const run = await queue();
+    const item = await repository.claim();
+    await removeSource();
+    await db.$executeRawUnsafe(`CREATE FUNCTION reject_deleted_qa_event() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN IF NEW.action='QA_SKIPPED' THEN RAISE EXCEPTION 'fixture failure'; END IF; RETURN NEW; END $$`);
+    await db.$executeRawUnsafe('CREATE TRIGGER reject_deleted_qa_event BEFORE INSERT ON "WarehouseQaEvent" FOR EACH ROW EXECUTE FUNCTION reject_deleted_qa_event()');
+    try {
+      await expect(workerFor({ evaluate: jest.fn() }).process(item)).rejects.toThrow();
+      expect(await repository.item(run.id, whid)).toEqual(item);
+      expect((await repository.events(run.id, whid)).some(event => event.action === 'QA_SKIPPED')).toBe(false);
+    } finally {
+      await db.$executeRawUnsafe('DROP TRIGGER reject_deleted_qa_event ON "WarehouseQaEvent"');
+      await db.$executeRawUnsafe('DROP FUNCTION reject_deleted_qa_event()');
+    }
+  });
+
+  test('live native sources still evaluate normally', async () => {
+    const run = await queue();
+    const item = await repository.claim();
+    const inference = { evaluate: jest.fn(async snapshot => ({ result: result(snapshot) })) };
+    await workerFor(inference).process(item);
+    expect(inference.evaluate).toHaveBeenCalledTimes(1);
+    expect((await repository.item(run.id, whid)).status).toBe('COMPLETED');
+    expect((await service.list(run.id)).total).toBe(1);
+    expect((await repository.events(run.id, whid)).filter(event => event.action === 'QA_EVALUATED')).toHaveLength(1);
+  });
+
+  test('the result-save source lock blocks deletion only until that short transaction ends', async () => {
+    await repository.transaction(async repo => {
+      expect(await repo.sourceExists(whid, true)).toBe(true);
+      await expect(db.$transaction(async tx => {
+        await tx.$executeRaw`SET LOCAL lock_timeout='100ms'`;
+        await tx.warehouse.delete({ where: { id: whid } });
+      })).rejects.toThrow();
+    });
+    expect(await repository.sourceExists(whid)).toBe(true);
+    await removeSource();
+    expect(await repository.sourceExists(whid)).toBe(false);
+  });
+
+  test('a replacement finishing during admin confirmation cannot deadlock warehouse and QA item locks', async () => {
+    const previous = await evaluated();
+    const snapshot = (await repository.item(previous.run.id, whid)).snapshot;
+    // Older releases admitted overlapping runs. Preserve their valid review history.
+    const next = await repository.transaction(repo => service.enqueue(repo, {
+      request_id: randomUUID(), warehouse_ids: [whid], mode: 'RECHECK', model: 'gpt-6.2-sol'
+    }, admin, [snapshot]));
+    await db.$executeRaw`UPDATE "WarehouseQaItem" SET "createdAt"=now()-interval '1 minute'
+      WHERE "runId"=${previous.run.id}`;
+    const item = await repository.claim();
+    const body = approval(previous.review);
+    const gate = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
+    const sourceLocked = gate(), releaseWorker = gate(), adminStarted = gate();
+    const sourceExists = QaRepository.prototype.sourceExists;
+    const lock = QaRepository.prototype.lock;
+    let adminPid;
+    const sourceSpy = jest.spyOn(QaRepository.prototype, 'sourceExists').mockImplementation(async function(id, locked) {
+      const found = await sourceExists.call(this, id, locked);
+      if (locked) { sourceLocked.resolve(); await releaseWorker.promise; }
+      return found;
+    });
+    const lockSpy = jest.spyOn(QaRepository.prototype, 'lock').mockImplementation(async function(key) {
+      await lock.call(this, key);
+      if (key === 'qa-review-request:' + body.request_id) {
+        [adminPid] = await this.db.$queryRaw`SELECT pg_backend_pid() AS pid`;
+        adminStarted.resolve();
+      }
+    });
+    let settled;
+    try {
+      const processing = workerFor({ evaluate: async row => ({ result: result(row) }) }).process(item);
+      await sourceLocked.promise;
+      settled = Promise.allSettled([processing, confirm(previous.run, body)]);
+      await adminStarted.promise;
+      // Wait for a database lock, rather than relying on an arbitrary race delay.
+      let blocked = false;
+      const deadline = Date.now() + 3000;
+      while (!blocked && Date.now() < deadline) {
+        const [state] = await db.$queryRaw`SELECT wait_event_type FROM pg_stat_activity WHERE pid=${adminPid.pid}`;
+        blocked = state?.wait_event_type === 'Lock';
+        if (!blocked) await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      expect(blocked).toBe(true);
+      releaseWorker.resolve();
+      const [evaluation, confirmation] = await settled;
+      expect(confirmation.reason?.meta?.code).not.toBe('40P01');
+      expect(evaluation.status).toBe('fulfilled');
+      expect(confirmation).toMatchObject({ status: 'rejected', reason: { code: 'QA_REVIEW_CONFLICT' } });
+      expect((await repository.item(next.id, whid)).status).toBe('COMPLETED');
+      expect((await repository.item(previous.run.id, whid)).result.stage).toBe('SUPERSEDED');
+      expect(await db.warehouseFieldReview.count()).toBe(0);
+    } finally {
+      releaseWorker.resolve();
+      if (settled) await settled;
+      sourceSpy.mockRestore();
+      lockSpy.mockRestore();
+    }
+  });
+
+  test('the backend runtime wires native deletion checks into the worker used by manual processing', async () => {
+    const runtime = require('../../src/warehouseQa/runtime');
+    const env = { AI_QA_ENABLED: 'true', AI_QA_SOURCE: 'warehouse', AI_QA_HANDOFF: 'field-review',
+      AI_QA_DATABASE_URL: base + '?schema=' + schema, DATABASE_URL: base + '?schema=' + schema };
+    const previous = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
+    Object.assign(process.env, env);
+    let inference;
+    try {
+      // Queue via the idle fixture, then exercise the actual configured runtime's
+      // bounded manual processing path. It shares this disposable database only.
+      const run = await queue();
+      await removeSource();
+      const native = runtime.getService({ fieldReviews });
+      inference = jest.spyOn(native.worker.inference, 'evaluate');
+      expect(await native.processRun(run.id)).toMatchObject({ status: 'COMPLETED', counts: { SKIPPED: 1 } });
+      expect(inference).not.toHaveBeenCalled();
+    } finally {
+      await runtime.stop();
+      inference?.mockRestore();
+      for (const [key, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[key]; else process.env[key] = value;
+      }
+    }
   });
 
   test('dry-run makes no changes; apply preserves evidence and records one cleanup audit per WHID; repeat is a no-op', async () => {

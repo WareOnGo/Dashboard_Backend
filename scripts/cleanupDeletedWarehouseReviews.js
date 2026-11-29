@@ -3,6 +3,7 @@
 const { randomUUID } = require('node:crypto');
 const { Prisma, PrismaClient } = require('@prisma/client');
 const { isAdmin } = require('../src/utils/admin');
+const { deletedSourceResult } = require('../src/warehouseQa/sourceDeletion');
 
 const activeStatuses = ['NEEDS_RESPONSE', 'AWAITING_ADMIN', 'CHANGES_REQUESTED'];
 const reason = 'Warehouse was deleted; removed from the review queue.';
@@ -43,7 +44,10 @@ async function cleanup(db, { warehouseIds, actorEmail, runBy, apply = false }) {
         WHERE "warehouseId"=${warehouseId} ORDER BY "runId" ${apply ? Prisma.sql`FOR UPDATE` : Prisma.empty}`);
       // Do not compete with an active inference lease in this maintenance command.
       if (items.some(item => ['QUEUED', 'RUNNING'].includes(item.status))) throw new Error('QA_WORK_STILL_PENDING');
-      const pendingQa = items.filter(item => ['AI_REVIEW', 'ASSIGNED_LOCAL'].includes(item.result?.stage));
+      const pendingQa = items.filter(item => ['AI_REVIEW', 'ASSIGNED_LOCAL'].includes(item.result?.stage) ||
+        // Repair failed items retired by an older cleanup without rewriting other history.
+        (item.status === 'FAILED' && item.result?.stage === 'STALE' &&
+          item.result.staleness?.reason === 'SOURCE_DELETED'));
       if (!reviews.length && !pendingQa.length) continue;
       const at = new Date();
       const metadata = {
@@ -72,18 +76,16 @@ async function cleanup(db, { warehouseIds, actorEmail, runBy, apply = false }) {
           } });
         }
         for (const item of pendingQa) {
-          const result = {
-            ...item.result, stage: 'STALE', version: item.result.version + 1, last_modified_at: at.toISOString(),
-            staleness: { current: false, reason: 'SOURCE_DELETED', changed_fields: [] },
-            removed_from_queue: { reason: 'SOURCE_DELETED', at: at.toISOString(), actor: actor.email }
-          };
+          const result = deletedSourceResult(item.result, actor.email, at);
           await tx.warehouseQaItem.update({
-            where: { runId_warehouseId: { runId: item.runId, warehouseId } }, data: { result, updatedAt: at }
+            where: { runId_warehouseId: { runId: item.runId, warehouseId } },
+            data: { result, status: 'SKIPPED', error: null, leaseToken: null, leaseUntil: null, updatedAt: at }
           });
           await tx.warehouseQaEvent.create({ data: {
             id: randomUUID(), runId: item.runId, warehouseId,
             actor: { id: String(actor.id), name: actor.name, email: actor.email }, action: 'WAREHOUSE_DELETED',
-            payload: { ...metadata, previous_stage: item.result.stage,
+            payload: { ...metadata, previous_stage: item.result.stage, previous_status: item.status,
+              previous_error: item.error,
               version_before: item.result.version, version_after: result.version }
           } });
         }
