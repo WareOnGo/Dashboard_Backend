@@ -59,6 +59,10 @@ beforeAll(async () => {
   expect(before.tables.every(t => !t.existed)).toBe(true);
   await migrate(db, true);
   await migrate(db, true);
+  const notificationMigration = require('../../scripts/migrateFieldReviewNotifications').migrate;
+  expect(await notificationMigration(db)).toMatchObject({ mode: 'dry-run', existed: false });
+  await notificationMigration(db, true);
+  expect(await notificationMigration(db, true)).toMatchObject({ mode: 'apply', existed: true });
 });
 afterAll(async () => {
   await db.$disconnect();
@@ -66,7 +70,7 @@ afterAll(async () => {
   await root.$disconnect();
 });
 beforeEach(async () => {
-  await db.$executeRawUnsafe('TRUNCATE "WarehouseFieldReviewEvent","WarehouseFieldFlag","WarehouseFieldReview","WarehouseFieldVersion","WarehouseFieldEdit","WarehouseData","Warehouse","VerifiedNumber",audit_logs CASCADE');
+  await db.$executeRawUnsafe('TRUNCATE "WarehouseFieldReviewEvent","WarehouseFieldFlag","WarehouseFieldReview","WarehouseFieldVersion","WarehouseFieldEdit","WarehouseData","Warehouse","VerifiedNumber",audit_logs,app_setting CASCADE');
   await db.verifiedNumber.createMany({
     data: [{
       id: 1,
@@ -2174,4 +2178,254 @@ test('reapplying the media migration preserves active reviews, gallery data and 
   expect(await db.warehouseFieldEdit.findMany({ orderBy: { id: 'asc' } })).toEqual(edits);
   await db.warehouse.update({ where: { id: 4821 }, data: { media: { images: ['https://media.example.test/new.jpg'], videos: [], docs: [] } } });
   expect(await db.warehouseFieldVersion.findUnique({ where: { warehouseId_fieldKey: { warehouseId: 4821, fieldKey: 'media' } } })).toMatchObject({ version: 1 });
+});
+
+describe('Ramesh QA assignment alerts', () => {
+  const { FieldReviewNotifications } = require('../../src/fieldReview/notifications');
+  const config = { endpoint: 'https://ramesh.invalid/v1/outbound-messages', key: 'fixture-secret', dashboardUrl: 'https://dashboard.invalid' };
+  let notifications, fetch;
+  const jobs = () => db.$queryRaw`SELECT * FROM "WarehouseFieldReviewNotification" ORDER BY "createdAt",id`;
+  const readyAgain = () => db.$executeRaw`UPDATE "WarehouseFieldReviewNotification" SET "availableAt"=CURRENT_TIMESTAMP`;
+  beforeEach(async () => {
+    await db.verifiedNumber.update({ where: { id: 2 }, data: { phone_number: '9876543210' } });
+    await db.verifiedNumber.update({ where: { id: 3 }, data: { phone_number: '8765432109' } });
+    fetch = jest.fn().mockResolvedValue({ status: 202, json: async () => ({ status: 'queued', messageId: 'ramesh-message' }) });
+    notifications = new FieldReviewNotifications(db, { config, fetch, logger: { warn: jest.fn() } });
+    notifications.wake = jest.fn(); // Explicit drains keep these tests deterministic; HTTP stays mocked.
+    service.notifications = notifications;
+    await notifications.settings().setQaWhatsAppAlerts(true, admin.email);
+  });
+  afterEach(() => { service.notifications = null; });
+
+  test('commits one immutable alert for a replayed assignment and clears its phone after acceptance', async () => {
+    const body = { requestId: randomUUID(), warehouseId: 4821, assigneeId: 2, fields: [{ key: 'ratePerSqft', comment: 'Check rent' }] };
+    const review = await service.create(body, admin);
+    await service.create(body, admin);
+    const [job] = await jobs();
+    expect(await jobs()).toHaveLength(1);
+    expect(job).toMatchObject({ state: 'PENDING', assigneeId: 2, warehouseId: 4821 });
+    expect(job.payload).toEqual({
+      to: '+919876543210', expiresInSeconds: 86400,
+      text: `Warehouse WH4821 has been flagged for QA and assigned to you.\n\nPlease review the flagged fields on the dashboard:\nhttps://dashboard.invalid/field-reviews?review=${review.id}`
+    });
+    expect(fetch).not.toHaveBeenCalled();
+    expect(JSON.stringify(review)).not.toContain('9876543210');
+    await notifications.drain();
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect((await jobs())[0]).toMatchObject({ state: 'ACCEPTED', messageId: 'ramesh-message', payload: null, attempts: 1 });
+    await notifications.drain();
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  test('a failed assignment response rolls back its alert and never wakes the sender', async () => {
+    const snapshot = jest.spyOn(service, 'detailTx').mockRejectedValueOnce(new Error('snapshot failure'));
+    try {
+      await expect(create()).rejects.toThrow('snapshot failure');
+      expect(await jobs()).toEqual([]);
+      expect(await db.warehouseFieldReview.count()).toBe(0);
+      expect(notifications.wake).not.toHaveBeenCalled();
+      expect(fetch).not.toHaveBeenCalled();
+    } finally { snapshot.mockRestore(); }
+  });
+
+  test('only the new assignee is notified after reassignment; choosing the same person adds no alert', async () => {
+    let review = await create();
+    review = await service.reassign(review.id, { requestId: randomUUID(), version: review.version, assigneeId: 3 }, admin);
+    await service.reassign(review.id, { requestId: randomUUID(), version: review.version, assigneeId: 3 }, admin);
+    expect(await jobs()).toHaveLength(2);
+    await notifications.drain();
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(fetch.mock.calls[0][1].body).to).toBe('+918765432109');
+    expect(await jobs()).toEqual(expect.arrayContaining([
+      expect.objectContaining({ assigneeId: 2, state: 'SKIPPED', lastErrorCode: 'ASSIGNMENT_CHANGED' }),
+      expect.objectContaining({ assigneeId: 3, state: 'ACCEPTED' })
+    ]));
+  });
+
+  test('new fields and reopened flags notify, while cancellation creates no alert', async () => {
+    const first = await create();
+    await notifications.drain();
+    await create(['ratePerSqft']);
+    await notifications.drain();
+    const cancelled = await service.cancel(first.id, first.flags[0].id, {
+      requestId: randomUUID(), version: first.flags[0].version, reason: 'Flag closed'
+    }, admin);
+    expect(await jobs()).toHaveLength(2);
+    const flag = cancelled.flags.find(item => item.id === first.flags[0].id);
+    await service.reopen(first.id, flag.id, { requestId: randomUUID(), version: flag.version }, admin);
+    await notifications.drain();
+    expect(await jobs()).toHaveLength(3);
+    expect(fetch).toHaveBeenCalledTimes(3);
+  });
+
+  test('an invalid roster phone is recorded as skipped without preventing assignment', async () => {
+    await db.verifiedNumber.update({ where: { id: 2 }, data: { phone_number: 'not-a-phone' } });
+    expect(await create()).toHaveProperty('id');
+    expect((await jobs())[0]).toMatchObject({ state: 'SKIPPED', lastErrorCode: 'PHONE_INVALID', payload: null });
+    await notifications.drain();
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  test('a restart retries an ambiguous acceptance using identical content and idempotency key', async () => {
+    fetch.mockRejectedValueOnce(new Error('response lost'));
+    await create();
+    await notifications.drain();
+    expect((await jobs())[0]).toMatchObject({ state: 'PENDING', lastErrorCode: 'TRANSPORT_ERROR' });
+    await readyAgain();
+    const restarted = new FieldReviewNotifications(db, { config, fetch });
+    fetch.mockResolvedValue({ status: 202, json: async () => ({ status: 'duplicate', messageId: 'ramesh-message' }) });
+    await restarted.drain();
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(fetch.mock.calls[0][1].body).toBe(fetch.mock.calls[1][1].body);
+    expect(fetch.mock.calls[0][1].headers).toEqual(fetch.mock.calls[1][1].headers);
+    expect((await jobs())[0]).toMatchObject({ state: 'ACCEPTED', attempts: 2 });
+  });
+
+  test('overlapping workers claim an alert once and a crashed lease is recoverable', async () => {
+    await create();
+    const claimed = await notifications.claim();
+    await notifications.drain();
+    expect(fetch).not.toHaveBeenCalled();
+    await db.$executeRaw`UPDATE "WarehouseFieldReviewNotification" SET "leaseUntil"=CURRENT_TIMESTAMP - interval '1 second' WHERE id=${claimed.id}`;
+    const otherWorker = new FieldReviewNotifications(db, { config, fetch });
+    await Promise.all([notifications.drain(), otherWorker.drain()]);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect((await jobs())[0]).toMatchObject({ state: 'ACCEPTED', attempts: 2 });
+    await notifications.finish(claimed, 'FAILED', 'STALE_WORKER');
+    expect((await jobs())[0]).toMatchObject({ state: 'ACCEPTED' });
+  });
+
+  test.each(['closed', 'expired', 'deleted'])('%s assignments are not sent', async state => {
+    const review = await create();
+    if (state === 'closed') await service.cancel(review.id, review.flags[0].id, {
+      requestId: randomUUID(), version: review.flags[0].version, reason: 'Already resolved'
+    }, admin);
+    if (state === 'expired') await db.$executeRaw`UPDATE "WarehouseFieldReviewNotification" SET "expiresAt"=CURRENT_TIMESTAMP - interval '1 second'`;
+    if (state === 'deleted') await db.warehouse.delete({ where: { id: 4821 } });
+    await notifications.drain();
+    expect(fetch).not.toHaveBeenCalled();
+    expect((await jobs())[0]).toMatchObject({ state: state === 'expired' ? 'EXPIRED' : 'SKIPPED', payload: null });
+  });
+
+  test('the admin switch persists in app_setting, pauses pending work across workers and does not backfill assignments made while off', async () => {
+    await create();
+    expect(await service.whatsappAlerts(admin, false)).toEqual({ enabled: false, available: true });
+    expect(await service.whatsappAlerts(admin)).toEqual({ enabled: false, available: true });
+    expect(await db.appSetting.findUnique({ where: { application_key: {
+      application: 'dashboard', key: 'qa_assignment_whatsapp_alerts'
+    } } })).toMatchObject({ value: false, updatedBy: admin.email });
+    const otherWorker = new FieldReviewNotifications(db, { config, fetch });
+    await otherWorker.drain();
+    expect(fetch).not.toHaveBeenCalled();
+    expect((await jobs())[0]).toMatchObject({ state: 'PENDING', attempts: 0 });
+    await create(['ratePerSqft']);
+    expect(await jobs()).toHaveLength(1);
+    await service.whatsappAlerts(admin, true);
+    await otherWorker.drain();
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect((await jobs())[0].state).toBe('ACCEPTED');
+  });
+
+  test('an admin can pause an already claimed job without consuming a retry', async () => {
+    await create();
+    const job = await notifications.claim();
+    await service.whatsappAlerts(admin, false);
+    expect(await notifications.dispatch(job)).toBe(false);
+    expect(fetch).not.toHaveBeenCalled();
+    expect((await jobs())[0]).toMatchObject({ state: 'PENDING', attempts: 0, leaseToken: null, leaseUntil: null });
+    await service.whatsappAlerts(admin, true);
+    await notifications.drain();
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  test('unset settings default off and a non-admin cannot change them even without the HTTP gate', async () => {
+    await db.appSetting.deleteMany();
+    expect(await service.whatsappAlerts(admin)).toEqual({ enabled: false, available: true });
+    await create();
+    expect(await jobs()).toEqual([]);
+    await db.verifiedNumber.update({ where: { id: 2 }, data: { reviewerAccess: true } });
+    await expect(service.whatsappAlerts(employee, true)).rejects.toMatchObject({ status: 403 });
+    expect(await db.appSetting.count()).toBe(0);
+  });
+
+  test.each(['reclaimed', 'expired'])('adversarial: a %s lease cannot submit its old in-memory payload', async state => {
+    await create();
+    const old = await notifications.claim();
+    if (state === 'reclaimed') await db.$executeRaw`UPDATE "WarehouseFieldReviewNotification"
+      SET "leaseToken"=${randomUUID()},"leaseUntil"=CURRENT_TIMESTAMP + interval '1 minute' WHERE id=${old.id}`;
+    else {
+      await db.$executeRaw`UPDATE "WarehouseFieldReviewNotification" SET "expiresAt"=CURRENT_TIMESTAMP - interval '1 second',"leaseUntil"=NULL WHERE id=${old.id}`;
+      await notifications.drain();
+    }
+    await notifications.dispatch(old);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  test.each(['dashboard', 'warehouse scope'])('adversarial: revoked %s access suppresses a queued alert', async grant => {
+    await create();
+    await db.verifiedNumber.update({ where: { id: 2 }, data: grant === 'dashboard'
+      ? { dashboardAccess: false } : { viewAllWarehouseEntries: false } });
+    await notifications.drain();
+    expect(fetch).not.toHaveBeenCalled();
+    expect((await jobs())[0]).toMatchObject({ state: 'SKIPPED', lastErrorCode: 'ACCESS_REVOKED' });
+  });
+
+  test('adversarial: a response awaiting verification no longer needs an assignment alert', async () => {
+    await submit(await create());
+    await notifications.drain();
+    expect(fetch).not.toHaveBeenCalled();
+    expect((await jobs())[0]).toMatchObject({ state: 'SKIPPED', lastErrorCode: 'NO_RESPONSE_NEEDED' });
+  });
+
+  test('adversarial: an ambiguous login identity cannot receive an assignment alert', async () => {
+    await create();
+    await db.verifiedNumber.update({ where: { id: 3 }, data: { email: employee.email.toUpperCase() } });
+    await expect(service.detail((await jobs())[0].reviewId, employee)).rejects.toMatchObject({ status: 403 });
+    await notifications.drain();
+    expect(fetch).not.toHaveBeenCalled();
+    expect((await jobs())[0]).toMatchObject({ state: 'SKIPPED', lastErrorCode: 'ACCESS_REVOKED' });
+  });
+
+  test('adversarial: missing outbox storage cannot be enabled through the panel', async () => {
+    await service.whatsappAlerts(admin, false);
+    await db.$executeRawUnsafe('ALTER TABLE "WarehouseFieldReviewNotification" RENAME TO "NotificationMigrationPending"');
+    try {
+      expect(await service.whatsappAlerts(admin)).toEqual({ enabled: false, available: false });
+      await expect(service.whatsappAlerts(admin, true)).rejects.toMatchObject({ code: 'QA_WHATSAPP_UNAVAILABLE' });
+      expect(await notifications.settings().getQaWhatsAppAlerts()).toBe(false);
+      await expect(create()).resolves.toHaveProperty('id');
+    } finally {
+      await db.$executeRawUnsafe('ALTER TABLE "NotificationMigrationPending" RENAME TO "WarehouseFieldReviewNotification"');
+    }
+  });
+
+  test('adversarial: pausing alerts does not retain expired recipient payloads indefinitely', async () => {
+    await create();
+    await db.$executeRaw`UPDATE "WarehouseFieldReviewNotification" SET "expiresAt"=CURRENT_TIMESTAMP - interval '1 second'`;
+    await service.whatsappAlerts(admin, false);
+    await notifications.drain();
+    expect(fetch).not.toHaveBeenCalled();
+    expect((await jobs())[0]).toMatchObject({ state: 'EXPIRED', payload: null });
+  });
+
+  test.each(['pause', 'access', 'response', 'assignee', 'ownership', 'identity'])('a concurrent %s change after recipient checks prevents submission', async change => {
+    const review = await create();
+    const job = await notifications.claim();
+    const settings = notifications.settings();
+    const delayedRead = jest.spyOn(notifications, 'settings').mockReturnValue({ getQaWhatsAppAlerts: async () => {
+      // Simulate a committed change after the dispatcher read its snapshots.
+      if (change === 'pause') await settings.setQaWhatsAppAlerts(false, admin.email);
+      if (change === 'access') await db.verifiedNumber.update({ where: { id: 2 }, data: { dashboardAccess: false } });
+      if (change === 'response') await submit(review);
+      if (change === 'assignee') await db.warehouseFieldReview.update({ where: { id: review.id }, data: { assigneeId: 3 } });
+      if (change === 'ownership') await db.warehouse.update({ where: { id: 4821 }, data: { uploadedBy: 'changed@example.test' } });
+      if (change === 'identity') await db.verifiedNumber.update({ where: { id: 3 }, data: { email: employee.email.toUpperCase() } });
+      return true;
+    } });
+    try {
+      expect(await notifications.dispatch(job)).toBe(false);
+      expect(fetch).not.toHaveBeenCalled();
+      expect((await jobs())[0]).toMatchObject({ state: 'PENDING', leaseToken: null, attempts: 0 });
+    } finally { delayedRead.mockRestore(); }
+  });
 });

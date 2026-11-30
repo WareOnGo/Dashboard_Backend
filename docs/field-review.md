@@ -62,6 +62,41 @@ The existing review tables are reused with one fixed key, `media`; individual-fi
 
 The media editor permits up to 200 files per proposed gallery and uses the shared upload control's 50 MB limit per file. System metadata, visibility controls and voice notes remain outside this gallery.
 
+## QA assignment WhatsApp alerts
+
+The backend can notify the assignee through Ramesh when manual flags or approved AI QA findings are assigned, when more fields are added, when a flag is reopened, or when work is reassigned to a different employee. Staged AI decisions, repeated requests, unchanged assignees, employee responses, verification and cancellation do not create alerts. Existing assignments are not backfilled when alerts are enabled.
+
+The recipient comes from `VerifiedNumber.phone_number`, looked up using the saved `assigneeId` (the roster row ID, not a name or the warehouse owner's phone). The message reads:
+
+```text
+Warehouse WH4821 has been flagged for QA and assigned to you.
+
+Please review the flagged fields on the dashboard:
+https://<dashboard-host>/field-reviews?review=<review-id>
+```
+
+The dashboard preserves this review link through Google sign-in. Normal review permissions still apply.
+
+Admins control **WhatsApp alerts** from the Flag Review Queue header, including its AI flags stage. The shared preference uses the existing `AppSetting` model / `app_setting` table: `application = dashboard`, `key = qa_assignment_whatsapp_alerts`, with a JSON boolean value, authenticated admin `updatedBy`, and `updatedAt`. An absent setting defaults to off. This preference needs no additional table or schema migration. `GET`/`PATCH /api/field-reviews/settings/whatsapp-alerts` require fresh admin access; the PATCH body is `{ "enabled": true | false }`.
+
+The saved preference is read for new assignments and again before submitting an alert to Ramesh, without an instance-local cache. Turning it off stops new alerts and pauses pending ones. Turning it back on resumes eligible, unexpired pending alerts without restarting the backend; assignments created while off are not backfilled. The switch cannot enable delivery before deployment configuration and outbox database access are ready. It refreshes the saved preference when the browser window regains focus, without interrupting a pending save. Read/save errors require reloading the saved state before another change.
+
+Pausing is not cancellation: a send that passed the final database check immediately before the change, or a message already accepted by Ramesh, can still arrive. The database and remote HTTP request cannot commit atomically. The same limit applies to permissions or assignment changes made after that final check.
+
+To enable after deploying the backend and frontend changes:
+
+1. Run `node scripts/migrateFieldReviewNotifications.js` to inspect the target, then `node scripts/migrateFieldReviewNotifications.js --apply`. This creates one additive outbox table with RLS and revoked public/API-role access, and verifies backend access in the same transaction. It requires the existing field-review tables. No warehouse data is changed.
+2. Configure server-only `RAMESH_API_URL`, the dedicated `RAMESH_AUTOMATION_API_KEY`, and the public `FRONTEND_URL`. Use Ramesh's existing `POST /v1/outbound-messages` API and automation credential, not its admin token. Neither the phone number nor the credential is added to browser responses.
+3. Set `QA_WHATSAPP_ENABLED=true` and restart the backend to make the integration available. This deployment gate defaults to disabled. Missing/invalid enabled configuration fails startup. Apply the outbox migration before making the integration available.
+4. Run `npm run worker:qa-whatsapp` under a process supervisor on a host with continuous CPU, using the same database, admin allowlist and Ramesh configuration as the backend. The standalone process refuses to start with disabled transport or inaccessible/unmigrated storage, handles SIGINT/SIGTERM, and finishes its current dispatch before disconnecting. Deploy this worker separately when HTTP hosting throttles idle CPU. [AWS App Runner throttles idle provisioned instances](https://aws.amazon.com/apprunner/faqs/); its HTTP process alone does not guarantee timely background retries. No worker is installed by the migration or by this source change.
+5. As an admin, turn on **WhatsApp alerts** in the Flag Review Queue. Routine on/off changes use the saved setting and require no restart. Leaving the toggle off creates no new alert rows; expiry cleanup continues for existing rows. The panel refuses enabling when outbox storage is missing or inaccessible. Once enabled, loss of outbox write access fails the assignment transaction, preserving atomic assignment/notification admission.
+
+Each alert commits with the assignment and its audit event. Dispatch starts only after commit; the HTTP process and standalone worker poll every 15 seconds while running. A restarted instance recovers pending rows. Multiple consumers claim work using leases; retries use the same saved recipient, message and `Idempotency-Key`. Immediately before sending, a conditional database update checks current lease ownership, expiry, the shared preference, open assignment, pending response and recipient/warehouse snapshots. An expired or reclaimed worker cannot submit a stale in-memory payload after failing that check. Ramesh transport failures do not roll back assignments. The worker uses a 10-second HTTP deadline and exponential retry delays from 15 seconds to one hour for network failures, HTTP 408/429 and 5xx responses. Admission retries expire after 24 hours; accepted Ramesh messages have a 24-hour delivery expiry.
+
+Missing/invalid phones are recorded as `SKIPPED`. Pending alerts are suppressed if the review closes, its assignee changes, no fields still need an employee response, the employee becomes inactive, their phone changes, dashboard/warehouse access is revoked, their login identity becomes ambiguous, or the warehouse is deleted. `WarehouseFieldReviewNotification` retains the event/review/warehouse/assignee IDs, state, attempts, retry time, Ramesh message ID and bounded error code. Inspect `PENDING`, `FAILED`, `SKIPPED` and `EXPIRED` records for operational follow-up. Permanent HTTP errors require fixing configuration and reviewing the failed event; they are not automatically replayed. Recipient/message payloads are cleared after terminal processing and never logged or returned through the review API.
+
+`ACCEPTED` means Ramesh queued or deduplicated the request. It is not a WhatsApp delivery/read receipt. The saved message ID can be checked with Ramesh's `GET /v1/outbound-messages/:messageId`. Do not resend an uncertain delivery with a new idempotency key. Use the review-panel toggle to pause alerts; the running worker still expires overdue rows and clears their payloads while paused. The server deployment gate `QA_WHATSAPP_ENABLED=false` remains an emergency stop that takes effect when every consumer is restarted/stopped. With no running worker, expiry cleanup resumes only when a configured worker starts again; review history is preserved.
+
 ## Deployment
 
 The migration is additive and **is not applied automatically on server startup**. Production installation was applied and verified on 18 November 2026 (IST): all five tables, both tracking triggers, the active-review uniqueness indexes, RLS and backend access were verified, with direct public/API table access revoked.

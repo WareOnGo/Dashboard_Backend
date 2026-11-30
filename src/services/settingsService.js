@@ -11,6 +11,7 @@ const AUTO_APPROVE_KEY = 'auto_approve_submissions';
  * turns autopilot off).
  */
 const AUTO_APPROVE_DEFAULT = true;
+const QA_WHATSAPP_KEY = 'qa_assignment_whatsapp_alerts';
 
 /**
  * SettingsService — generic, application-namespaced runtime settings backed by
@@ -72,10 +73,21 @@ class SettingsService extends BaseService {
         await this.setSetting(APPLICATION, AUTO_APPROVE_KEY, next, updatedBy);
         return next;
     }
+
+    async getQaWhatsAppAlerts() {
+        return await this.getSetting(APPLICATION, QA_WHATSAPP_KEY, false) === true;
+    }
+
+    async setQaWhatsAppAlerts(enabled, updatedBy) {
+        if (typeof enabled !== 'boolean') throw new TypeError('WhatsApp alert setting must be a boolean.');
+        await this.setSetting(APPLICATION, QA_WHATSAPP_KEY, enabled, updatedBy);
+        return enabled;
+    }
 }
 
 SettingsService.APPLICATION = APPLICATION;
 SettingsService.AUTO_APPROVE_KEY = AUTO_APPROVE_KEY;
 SettingsService.AUTO_APPROVE_DEFAULT = AUTO_APPROVE_DEFAULT;
+SettingsService.QA_WHATSAPP_KEY = QA_WHATSAPP_KEY;
 
 module.exports = SettingsService;

@@ -3,6 +3,7 @@
 const app = require('./app');
 const database = require('./utils/database');
 const warehouseQa = require('./warehouseQa/runtime');
+const notifications = require('./container').resolve('fieldReviewNotifications');
 const PORT = process.env.PORT || 3001;
 let shuttingDown = false;
 
@@ -34,7 +35,7 @@ const gracefulShutdown = async (signal) => {
 
     try {
         const requestsDrained = new Promise(resolve => server.close(resolve));
-        await Promise.all([requestsDrained, warehouseQa.stopWorkers()]);
+        await Promise.all([requestsDrained, warehouseQa.stopWorkers(), notifications.stop()]);
         // HTTP transactions must finish before the optional QA pool is closed.
         await warehouseQa.stop();
         // Close database connections
@@ -86,6 +87,7 @@ process.on('unhandledRejection', (reason, promise) => {
  */
 const server = app.listen(PORT, process.env.HOST || '0.0.0.0', () => {
     warehouseQa.start(() => require('./container').resolve('warehouseQaService'));
+    notifications.start();
     console.log(`🚀 Warehouse API Server started successfully!`);
     console.log(`📍 Server listening on http://localhost:${PORT}`);
     console.log(`🏗️  Architecture: MVC Pattern`);

@@ -15,6 +15,7 @@ const {
   ReviewError
 } = require('../fieldReview/service');
 const WarehouseValidator = require('../validators/warehouseValidator');
+const SettingsService = require('../services/settingsService');
 const id = z.string().uuid();
 const number = z.coerce.number().int().positive().max(2147483647);
 const query = WarehouseValidator.warehouseQuerySchema.omit({
@@ -67,6 +68,14 @@ function createRouter(service, auth = authMiddleware) {
       next(error);
     }
   };
+  router.get('/settings/whatsapp-alerts', auth.requireAccess(CAPS.ADMIN, { fresh: true }), route(r => service.whatsappAlerts(r.user)));
+  router.patch('/settings/whatsapp-alerts', auth.requireAccess(CAPS.ADMIN, { fresh: true }), route(async r => {
+    const { enabled } = z.object({ enabled: z.boolean() }).strict().parse(r.body);
+    const result = await service.whatsappAlerts(r.user, enabled);
+    r.audit?.('UPDATE', 'app_setting', SettingsService.QA_WHATSAPP_KEY,
+      `QA WhatsApp alerts ${enabled ? 'ENABLED' : 'DISABLED'}`, { enabled });
+    return result;
+  }));
   router.get('/setup/:warehouseId', auth.requireAccess(CAPS.REVIEW, { fresh: true }), route(r => service.setup(number.parse(r.params.warehouseId), r.user)));
   router.get('/reviewers', auth.requireAccess(CAPS.REVIEW, { fresh: true }), route(r => service.reviewers(r.user,
     z.object({ assigneeId: number.optional() }).strict().parse(r.query))));

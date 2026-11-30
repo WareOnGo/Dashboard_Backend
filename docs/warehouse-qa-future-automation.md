@@ -1,6 +1,8 @@
-# Deferred: hourly warehouse QA and alerts
+# Deferred: hourly warehouse QA and operational alerts
 
 **Status: later phase, outside the manual QA release.** The manual dashboard flow does not require a scheduler, cron secret, forward-scan timestamp or automated alerts. Do not install or enable the timer as part of the manual rollout. The backend worker only processes explicitly queued work; it does not select new warehouses on its own.
+
+Employee [QA assignment WhatsApp alerts](field-review.md#qa-assignment-whatsapp-alerts) are implemented separately and can be enabled for manual flags and approved AI handoff. The alerting backlog below concerns scheduler/QA operations, not assignment messages.
 
 ## Hourly selection
 

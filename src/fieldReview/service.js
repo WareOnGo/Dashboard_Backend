@@ -98,10 +98,27 @@ function scrubFlag(flag, reveal = false) {
   return copy;
 }
 class FieldReviewService {
-  constructor(db, microMarketService = null, fileUploadService = null) {
+  constructor(db, microMarketService = null, fileUploadService = null, notifications = null) {
     this.db = db;
     this.microMarketService = microMarketService;
     this.fileUploadService = fileUploadService;
+    this.notifications = notifications;
+  }
+  async whatsappAlerts(user, enabled) {
+    const result = await this.db.$transaction(async tx => {
+      const actor = await this.actor(tx, user, true);
+      if (!actor.isAdmin) fail(403, 'FIELD_REVIEW_FORBIDDEN', 'Only admins can manage WhatsApp alerts.');
+      if (!this.notifications) fail(503, 'QA_WHATSAPP_UNAVAILABLE', 'WhatsApp alerts are not available yet.');
+      const current = await this.notifications.getSettings(tx);
+      if (enabled !== undefined) {
+        if (enabled && !current.available)
+          fail(503, 'QA_WHATSAPP_UNAVAILABLE', 'WhatsApp alerts are not available yet.');
+        await this.notifications.settings(tx).setQaWhatsAppAlerts(enabled, actor.email);
+      }
+      return { ...current, enabled: enabled ?? current.enabled };
+    });
+    if (enabled === true) this.notifications.wake();
+    return result;
   }
   async actor(tx, user, reviewerOnly = false) {
     const rows = await tx.verifiedNumber.findMany({
@@ -405,10 +422,12 @@ class FieldReviewService {
       actorId: actor.id
     };
   }
-  mutate(warehouseId, user, body, action, run, target = {}) {
-    return this.db.$transaction(tx => this.mutateTx(tx, warehouseId, user, body, action, run, target), {
+  async mutate(warehouseId, user, body, action, run, target = {}) {
+    const result = await this.db.$transaction(tx => this.mutateTx(tx, warehouseId, user, body, action, run, target), {
       timeout: 15000
     });
+    this.notifications?.wake();
+    return result;
   }
   async mutateTx(tx, warehouseId, user, body, action, run, target = {}) {
     const hash = createHash('sha256').update(JSON.stringify({
@@ -430,7 +449,7 @@ class FieldReviewService {
       return this.detailTx(tx, previous.reviewId, actor);
     }
     const result = await run(tx, actor, warehouse);
-    await tx.warehouseFieldReviewEvent.create({
+    const event = await tx.warehouseFieldReviewEvent.create({
       data: {
         reviewId: result.reviewId,
         flagId: result.flagId,
@@ -448,7 +467,7 @@ class FieldReviewService {
         status: active
       }
     });
-    await tx.warehouseFieldReview.update({
+    const review = await tx.warehouseFieldReview.update({
       where: {
         id: result.reviewId
       },
@@ -461,6 +480,7 @@ class FieldReviewService {
     });
     // Prepare the response before committing. A failed snapshot read must
     // roll back the write instead of reporting an error after it succeeded.
+    await this.notifications?.enqueue(tx, event, review);
     return this.detailTx(tx, result.reviewId, actor);
   }
   create(body, user) {

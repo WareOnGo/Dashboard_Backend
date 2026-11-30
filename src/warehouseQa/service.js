@@ -620,6 +620,7 @@ class QaService {
       });
       return updated;
     });
+    if (result.stage === 'ASSIGNED') this.fieldReviews?.notifications?.wake();
     if (operation === 'retry' || result.recheck_run_id) void this.worker.drain();
     if (result.stage === 'STALE')
       fail(

@@ -1,6 +1,6 @@
 # Manual warehouse QA rollout
 
-**Current release: an admin starts QA for selected warehouse IDs, reviews the flags, then assigns approved fields through the normal employee workflow.** A scheduler and automated alerts are not prerequisites. Their backlog and inactive templates are documented in [future automation](warehouse-qa-future-automation.md).
+**Current release: an admin starts QA for selected warehouse IDs, reviews the flags, then assigns approved fields through the normal employee workflow.** Optional [Ramesh assignment alerts](field-review.md#qa-assignment-whatsapp-alerts) have a separate migration and server configuration. A scheduler and operational alerts are not prerequisites. Their backlog and inactive templates are documented in [future automation](warehouse-qa-future-automation.md).
 
 This is a deployment procedure, not a record of a completed production deployment. See the [readiness report](warehouse-qa-production-readiness.md) for verification. Local source reads and disposable fixture tests have not created production employee tasks.
 

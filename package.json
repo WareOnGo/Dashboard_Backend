@@ -6,6 +6,7 @@
   "scripts": {
     "start": "node index.js",
     "dev": "nodemon index.js",
+    "worker:qa-whatsapp": "node scripts/runQaWhatsAppWorker.js",
     "test": "jest",
     "test:watch": "jest --watch",
     "test:ci": "jest --coverage --watchAll=false --runInBand",

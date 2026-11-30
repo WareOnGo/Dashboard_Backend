@@ -2,7 +2,7 @@
 
 The dashboard's **Flagged for review → AI flags** stage uses `/api/ai-qa` on the existing Express application. It uses the normal frontend API client and dashboard JWT. Every review endpoint rechecks admin access against the active roster. It has no Vite proxy, separate Python service, browser API key, or development-only UI gate.
 
-**The current release is manually triggered QA.** Admins enter WHIDs, review the suggestions and assign approved fields. A scheduler and automated alerts are deferred to [the later automation phase](warehouse-qa-future-automation.md); they are not requirements for using this manual workflow.
+**The current release is manually triggered QA.** Admins enter WHIDs, review the suggestions and assign approved fields. Optional [Ramesh assignment alerts](field-review.md#qa-assignment-whatsapp-alerts) notify the employee after real handoff. A scheduler and operational alerts are deferred to [the later automation phase](warehouse-qa-future-automation.md); they are not requirements for using this manual workflow.
 
 The current local configuration tests **production reads with local QA storage**, with assignment staging still enabled. WH603, WH1065, WH1570, WH3393 and WH3474 were previously evaluated through the native API using Sol and SOP 0.7. Saved evaluations remain historical evidence; runs without the current execution identity must be reevaluated before assignment. The original ten-snapshot pilot remains available as history.
 
@@ -153,7 +153,7 @@ The model receives only required text dependencies, with listing text treated as
 
 Only `INCORRECT` rejections count as false positives. Admin-added misses must identify a specific passed check; other additions are coverage gaps. Only explicitly reviewed, covered columns count as clean. The selected ten warehouses are a UX/refinement corpus, not a population accuracy estimate.
 
-Local assignments remain staged by configuration. Real handoff is covered by disposable database and native browser checks. Manual production rollout requires the additive migration, production secrets, `field-review` handoff mode and the normal deployment smoke check. The scheduler and automated alerts are a later phase. No production migration or scheduler has been applied during this work. See [the readiness report](warehouse-qa-production-readiness.md).
+Local assignments remain staged by configuration. Real handoff is covered by disposable database and native browser checks. Manual production rollout requires the additive migration, production secrets, `field-review` handoff mode and the normal deployment smoke check. The scheduler and operational alerts are a later phase; assignment WhatsApp alerts have their own opt-in setup linked above. No production migration or scheduler has been applied during this work. See [the readiness report](warehouse-qa-production-readiness.md).
 
 ## Verification
 

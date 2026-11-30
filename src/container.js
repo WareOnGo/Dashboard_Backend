@@ -1,6 +1,7 @@
 // src/container.js
 const database = require('./utils/database');
 const { FieldReviewService } = require('./fieldReview/service');
+const { FieldReviewNotifications } = require('./fieldReview/notifications');
 
 // Import Models
 const WarehouseModel = require('./models/warehouseModel');
@@ -201,7 +202,8 @@ class Container {
      */
     initialize() {
         this.registerSingleton('warehouseQaService', container => require('./warehouseQa/runtime').getService({ fieldReviews: container.resolve('fieldReviewService') }));
-        this.registerSingleton('fieldReviewService', container => new FieldReviewService(database.getClient(), container.resolve('microMarketService'), container.resolve('fileUploadService')));
+        this.registerSingleton('fieldReviewNotifications', () => new FieldReviewNotifications(database.getClient()));
+        this.registerSingleton('fieldReviewService', container => new FieldReviewService(database.getClient(), container.resolve('microMarketService'), container.resolve('fileUploadService'), container.resolve('fieldReviewNotifications')));
         // Register Models (singletons)
         // Models are stateless and can be safely shared across requests
         this.registerSingleton('warehouseModel', () => {

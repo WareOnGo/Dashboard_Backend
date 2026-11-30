@@ -5,6 +5,7 @@ const testDatabaseUrl = require('../helpers/testDatabaseUrl');
 const { migrate: migrateReviews } = require('../../scripts/migrateFieldReview');
 const { migrate: migrateQa } = require('../../scripts/migrateWarehouseQa');
 const { FieldReviewService } = require('../../src/fieldReview/service');
+const { FieldReviewNotifications } = require('../../src/fieldReview/notifications');
 const { QaRepository } = require('../../src/warehouseQa/repository');
 const { QaSource } = require('../../src/warehouseQa/source');
 const { QaService } = require('../../src/warehouseQa/service');
@@ -18,7 +19,11 @@ const base = testDatabaseUrl(process.env.TEST_DATABASE_URL);
 const root = new PrismaClient({ datasources: { db: { url: base } } });
 const db = new PrismaClient({ datasources: { db: { url: base + '?schema=' + schema } } });
 const repository = new QaRepository(db);
-const fieldReviews = new FieldReviewService(db);
+const notifications = new FieldReviewNotifications(db, { config: {
+  endpoint: 'https://ramesh.invalid/v1/outbound-messages', key: 'fixture-secret', dashboardUrl: 'https://dashboard.invalid'
+} });
+notifications.wake = jest.fn();
+const fieldReviews = new FieldReviewService(db, null, null, notifications);
 const source = new QaSource({ repository, sourceDb: () => db, mode: 'warehouse' });
 const idle = { drain: jest.fn().mockResolvedValue() };
 const service = new QaService({
@@ -40,6 +45,7 @@ beforeAll(async () => {
   created = true;
   await createSchema(db);
   await migrateReviews(db, true);
+  await require('../../scripts/migrateFieldReviewNotifications').migrate(db, true);
   await migrateQa(db, true);
 });
 afterAll(async () => {
@@ -49,8 +55,9 @@ afterAll(async () => {
 });
 beforeEach(async () => {
   await db.$executeRawUnsafe(
-    'TRUNCATE "WarehouseQaEvent","WarehouseQaItem","WarehouseQaRun","WarehouseQaCache","WarehouseQaCursor","WarehouseFieldReviewEvent","WarehouseFieldFlag","WarehouseFieldReview","WarehouseFieldVersion","WarehouseFieldEdit","WarehouseData","Warehouse","VerifiedNumber",audit_logs CASCADE'
+    'TRUNCATE "WarehouseQaEvent","WarehouseQaItem","WarehouseQaRun","WarehouseQaCache","WarehouseQaCursor","WarehouseFieldReviewEvent","WarehouseFieldFlag","WarehouseFieldReview","WarehouseFieldVersion","WarehouseFieldEdit","WarehouseData","Warehouse","VerifiedNumber",audit_logs,app_setting CASCADE'
   );
+  await notifications.settings().setQaWhatsAppAlerts(true, admin.email);
   await db.verifiedNumber.createMany({
     data: [
       {
@@ -65,7 +72,7 @@ beforeEach(async () => {
         id: 2,
         name: 'Employee fixture',
         email: employee.email,
-        phone_number: 'qa-employee',
+        phone_number: '9876543210',
         is_active: true,
         dashboardAccess: true,
         viewOwnWarehouseEntries: true,
@@ -629,6 +636,8 @@ test('approved AI/human flags enter the ordinary employee workflow atomically an
   expect((await confirm(run, body)).handoff.review_id).toBe(assigned.id);
   expect(await db.warehouseFieldReview.count()).toBe(1);
   expect(await db.warehouseFieldReviewEvent.count({ where: { action: 'CREATED' } })).toBe(1);
+  expect(await db.$queryRaw`SELECT state,"assigneeId" FROM "WarehouseFieldReviewNotification"`)
+    .toEqual([{ state: 'PENDING', assigneeId: 2 }]);
   expect((await repository.events(run.id, whid)).filter((event) => event.action === 'CONFIRM')).toHaveLength(
     1
   );
@@ -859,6 +868,7 @@ test('failure to write the QA audit rolls back real task creation and all employ
     expect(await db.warehouseFieldReview.count()).toBe(0);
     expect(await db.warehouseFieldFlag.count()).toBe(0);
     expect(await db.warehouseFieldReviewEvent.count()).toBe(0);
+    expect(await db.$queryRaw`SELECT id FROM "WarehouseFieldReviewNotification"`).toEqual([]);
     expect((await repository.item(run.id, whid)).result.version).toBe(0);
   } finally {
     await db.$executeRawUnsafe('ALTER TABLE "WarehouseQaEvent" DROP CONSTRAINT audit_failure');

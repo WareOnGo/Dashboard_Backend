@@ -7,6 +7,7 @@ const literal = value => "'" + String(value).replaceAll("'", "''") + "'";
 // Isolated-schema fixture, never production DDL. Callers must validate their URL
 // with testDatabaseUrl before creating a connection.
 async function createSchema(db) {
+  await db.$executeRawUnsafe('CREATE TABLE app_setting (application text NOT NULL, key text NOT NULL, value jsonb NOT NULL, "updatedBy" text, "updatedAt" timestamp(3) NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY (application,key))');
   const names = ['VerifiedNumber', 'Warehouse', 'WarehouseData', 'WarehouseProximity', 'AuditLog'];
   const models = names.map(name => Prisma.dmmf.datamodel.models.find(model => model.name === name));
   const enums = new Set(models.flatMap(model => model.fields.filter(field => field.kind === 'enum').map(field => field.type)));

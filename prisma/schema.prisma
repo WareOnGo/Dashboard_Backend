@@ -1269,7 +1269,28 @@ model WarehouseFieldReviewEvent {
   requestHash String?
   createdAt   DateTime @default(now())
   review      WarehouseFieldReview @relation(fields: [reviewId], references: [id], onDelete: Restrict)
+  notification WarehouseFieldReviewNotification?
   @@index([reviewId, createdAt])
+}
+
+model WarehouseFieldReviewNotification {
+  id            String @id
+  reviewId      String
+  warehouseId   Int
+  assigneeId    Int
+  state         String @default("PENDING")
+  payload       Json?
+  attempts      Int @default(0)
+  availableAt   DateTime @default(now())
+  expiresAt     DateTime
+  leaseToken    String?
+  leaseUntil    DateTime?
+  messageId     String?
+  lastErrorCode String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @default(now()) @updatedAt
+  event         WarehouseFieldReviewEvent @relation(fields: [id], references: [id], onDelete: Restrict)
+  @@index([state, availableAt])
 }
 
 model WarehouseFieldVersion {

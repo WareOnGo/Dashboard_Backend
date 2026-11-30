@@ -6,9 +6,14 @@ const mockQa = {
   stopWorkers: jest.fn().mockResolvedValue(),
   stop: jest.fn().mockResolvedValue()
 };
+const mockNotifications = { start: jest.fn(), stop: jest.fn().mockResolvedValue() };
 jest.mock('../../src/app', () => mockApp);
 jest.mock('../../src/utils/database', () => mockDatabase);
 jest.mock('../../src/warehouseQa/runtime', () => mockQa);
+jest.mock('../../src/container', () => ({ resolve: jest.fn(name => {
+  if (name === 'fieldReviewNotifications') return mockNotifications;
+  throw new Error('Unexpected dependency: ' + name);
+}) }));
 
 let on, previousPort, previousHost;
 beforeEach(() => {
@@ -40,6 +45,7 @@ test.each([undefined, '127.0.0.1'])('production startup preserves timeouts and b
   expect(mockServer).toMatchObject({ timeout: 115000, keepAliveTimeout: 115000, headersTimeout: 120000 });
   expect(mockServer.on).toHaveBeenCalledWith('error', expect.any(Function));
   expect(mockQa.start).toHaveBeenCalledWith(expect.any(Function));
+  expect(mockNotifications.start).toHaveBeenCalledTimes(1);
 });
 
 test('shutdown stops claiming but keeps database pools open until in-flight HTTP transactions finish', async () => {
@@ -54,6 +60,7 @@ test('shutdown stops claiming but keeps database pools open until in-flight HTTP
     const closing = shutdown('SIGTERM');
     await Promise.resolve();
     expect(mockQa.stopWorkers).toHaveBeenCalledTimes(1);
+    expect(mockNotifications.stop).toHaveBeenCalledTimes(1);
     expect(mockQa.stop).not.toHaveBeenCalled();
     expect(mockDatabase.disconnect).not.toHaveBeenCalled();
     await shutdown('SIGTERM');
@@ -69,4 +76,21 @@ test('shutdown stops claiming but keeps database pools open until in-flight HTTP
   } finally {
     exit.mockRestore();
   }
+});
+
+test('shutdown waits for an in-flight notification before closing its database', async () => {
+  const exit = jest.spyOn(process, 'exit').mockImplementation(() => {});
+  let finishNotification;
+  mockServer.close.mockImplementation(callback => callback());
+  mockNotifications.stop.mockImplementationOnce(() => new Promise(resolve => { finishNotification = resolve; }));
+  try {
+    require('../../index');
+    const shutdown = on.mock.calls.find(([name]) => name === 'SIGTERM')[1];
+    const closing = shutdown('SIGTERM');
+    await Promise.resolve();
+    expect(mockDatabase.disconnect).not.toHaveBeenCalled();
+    finishNotification();
+    await closing;
+    expect(mockDatabase.disconnect).toHaveBeenCalledTimes(1);
+  } finally { exit.mockRestore(); }
 });
