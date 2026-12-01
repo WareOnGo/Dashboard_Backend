@@ -39,7 +39,7 @@ test.each([
     expect(warehouse.lastEditedBy).toBe(expected);
     expect(warehouse.uploadedBy).toBe(submission.uploadedBy);
     expect(model.update).toHaveBeenCalledWith(123, expect.objectContaining({ lastEditedBy: expected }), undefined,
-        { actorEmail: expected }, { WarehouseData: { is: { powerKva: '500' } } });
+        { actorEmail: expected }, { warehouseType: submission.warehouseType, WarehouseData: { is: { powerKva: '500' } } });
     expect(changes.map(change => change.field)).toEqual(['warehouseData.powerKva']);
 });
 

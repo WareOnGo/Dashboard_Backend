@@ -3,6 +3,19 @@ const { randomUUID } = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 
+test.each(['ratePerSqft', 'compliances'])('%s corrections require an explicit value before normalizing BTS blanks', async key => {
+  const { validateFormChanges } = require('../../src/utils/formChanges');
+  const { btsForm } = require('../fixtures/btsForm');
+  expect(() => parseValue(key, undefined)).toThrow('A proposed value is required');
+  for (const value of [null, '', ' ']) {
+    const patch = patchFor(key, parseValue(key, value));
+    expect(patch).toEqual({ [key]: '' });
+    await expect(validateFormChanges({ ...btsForm(), [key]: 'Existing answer' }, patch)).resolves.toBeNull();
+    await expect(validateFormChanges({ ...btsForm(), warehouseType: 'PEB', [key]: 'Existing answer' }, patch))
+      .rejects.toMatchObject({ statusCode: 400 });
+  }
+});
+
 test.each(['warehouseData.latitude', 'warehouseData.longitude', 'chargeableArea'])(
   '%s never coerces malformed JSON into a valid number', key => {
     for (const value of [false, true, [], [12], {}, '', '  ', '12', Infinity, NaN]) {

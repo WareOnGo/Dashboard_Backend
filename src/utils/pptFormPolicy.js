@@ -18,10 +18,18 @@ const PPT_FORM_FIELDS = [
     { key: 'washroom_count', label: 'Washroom Count', kind: 'washrooms' },
     { key: 'fireNocAvailable', label: 'Fire NOC Available', nested: true, kind: 'boolean' },
     { key: 'fireSafetyMeasures', label: 'Fire Safety Measures', nested: true },
+    // New snapshot keys remain optional for clients opened before this policy.
+    { key: 'compliances', label: 'Compliances', snapshotOptional: true },
+    { key: 'land_parcel_size', label: 'Land Parcel Size', kind: 'landArea', btsOnly: true, snapshotOptional: true },
+    { key: 'listing_type', label: 'Listing Type', btsOnly: true, snapshotOptional: true },
 ];
+const BTS_OPTIONAL_FIELDS = ['ratePerSqft', 'compliances', 'clearHeightFt', 'plinthHeightFt', 'numberOfDocks',
+    'canopyType', 'flooringType', 'floorStrengthPerSqm', 'ventilationType', 'powerKva', 'washroom_count',
+    'fireNocAvailable', 'fireSafetyMeasures'];
 const HANDOVER_FIELDS = ['handoverType', 'handoverDate', 'handoverLeadValue', 'handoverLeadUnit'];
 const HANDOVER_LABELS = ['Handover type', 'Handover date', 'Handover lead time', 'Handover lead-time unit'];
 const flatFormValues = value => ({ ...value, ...(value?.WarehouseData || value?.warehouseData || {}) });
+const isBtsWarehouse = row => String(row?.warehouseType || '').trim().toUpperCase() === 'BTS';
 const isBlankAnswer = value => value == null || typeof value === 'string' && /^(?:\s*|\s*n\/?a\s*)$/i.test(value)
     || Array.isArray(value) && value.length === 0;
 const sameAnswer = (a, b) => isBlankAnswer(a) && isBlankAnswer(b)
@@ -43,11 +51,12 @@ function fieldAnswerError(field, value) {
     const text = value.trim();
     if (field.choices) return field.choices.includes(text) ? null : 'Select an available option.';
     if (field.kind === 'count') return /^\d+$/.test(text) && Number.isSafeInteger(Number(text)) ? null : 'Enter a whole number of zero or more.';
-    if (['length', 'load', 'power'].includes(field.kind)) {
+    if (['length', 'load', 'power', 'landArea'].includes(field.kind)) {
         if (field.kind === 'power' && /^as\s+per\s+requirement$/i.test(text)) return null;
         if (field.kind === 'load' && /^to\s+be\s+confirmed$/i.test(text)) return null;
         const match = /^(\d+(?:\.\d+)?|\.\d+)\s*(.*?)$/.exec(text);
-        const units = { length: ['', 'feet', 'ft', 'metres', 'm'], load: ['', 'tonnes/sq m'], power: ['', 'kva', 'hp'] };
+        const units = { length: ['', 'feet', 'ft', 'metres', 'm'], load: ['', 'tonnes/sq m'], power: ['', 'kva', 'hp'],
+            landArea: ['', 'acres', 'acre', 'hectares', 'hectare', 'ha', 'sq ft', 'sq m'] };
         return match && Number.isFinite(Number(match[1])) && (field.zero ? Number(match[1]) >= 0 : Number(match[1]) > 0)
             && units[field.kind].includes(match[2].toLowerCase()) ? null : 'Enter a valid measurement and unit.';
     }
@@ -102,21 +111,32 @@ function pptFormIssues(original, edits) {
     const before = original == null ? null : flatFormValues(original);
     const patch = flatFormValues(edits);
     const after = { ...before, ...patch };
+    const bts = isBtsWarehouse(after);
+    const btsChanged = before && isBtsWarehouse(before) !== bts;
     const issues = [];
     for (const field of PPT_FORM_FIELDS) {
-        if (before && (!Object.hasOwn(patch, field.key) || sameAnswer(before[field.key], after[field.key]))) continue;
+        if (field.btsOnly && !bts) continue;
         const value = after[field.key];
+        const optional = bts && BTS_OPTIONAL_FIELDS.includes(field.key);
+        // A type transition rechecks the requirements of the resulting row.
+        // Full BTS forms must supply the mandatory land/site answers; unrelated
+        // partial updates can still leave untouched legacy answers alone.
+        const requiredBlank = bts && !optional && Object.hasOwn(patch, field.key) && isBlankAnswer(value);
+        // Becoming optional must not force a rewrite of untouched legacy data.
+        if (before && (!btsChanged || optional) && !requiredBlank
+            && (!Object.hasOwn(patch, field.key) || sameAnswer(before[field.key], value))) continue;
+        if (optional && isBlankAnswer(value)) continue;
         let message = isBlankAnswer(value)
             ? `${field.label} ${before && !isBlankAnswer(before[field.key]) ? 'cannot be cleared' : 'is required'}.`
             : fieldAnswerError(field, value);
-        if (!message && before && field.kind === 'washrooms') {
+        if (!message && before && !optional && field.kind === 'washrooms') {
             const previous = washroomCounts(before[field.key]), next = washroomCounts(value);
             const cleared = ['male', 'female'].filter(key => previous && Object.hasOwn(previous, key) && !Object.hasOwn(next || {}, key));
             if (cleared.length) message = `${cleared.map(key => key[0].toUpperCase() + key.slice(1)).join(' and ')} washroom count cannot be cleared.`;
         }
         if (message) issues.push({ path: field.nested ? ['warehouseData', field.key] : [field.key], message });
     }
-    if (!before || HANDOVER_FIELDS.some(key => Object.hasOwn(patch, key))) {
+    if (!before || btsChanged || HANDOVER_FIELDS.some(key => Object.hasOwn(patch, key))) {
         const addIssue = (key, message) => {
             if (!issues.some(issue => issue.path[0] === key)) issues.push({ path: [key], message });
         };
@@ -127,7 +147,7 @@ function pptFormIssues(original, edits) {
         });
         const unchanged = before && sameAnswer(activeHandover(before), activeHandover(after));
         const emptyLegacy = before && !hasHandoverAnswer(before) && !hasHandoverAnswer(after);
-        if (!unchanged && !emptyLegacy) {
+        if (bts || btsChanged || (!unchanged && !emptyLegacy)) {
             if (!['FIXED', 'VARIABLE'].includes(mode(after))) addIssue('handoverType', 'Select Fixed or Variable handover.');
             else if (mode(after) === 'VARIABLE') {
                 const lead = after.handoverLeadValue;
@@ -141,10 +161,14 @@ function pptFormIssues(original, edits) {
     return issues;
 }
 
-function pptFieldRequired(original, key) {
+function pptFieldRequired(original, key, edits = {}) {
+    const row = flatFormValues(original), after = { ...row, ...flatFormValues(edits) };
+    if (isBtsWarehouse(after)) return !BTS_OPTIONAL_FIELDS.includes(key);
+    if (key === 'land_parcel_size') return false;
+    if (['ratePerSqft', 'compliances', 'listing_type'].includes(key)) return true;
+    if (isBtsWarehouse(row)) return true;
     if (!original) return true;
-    const row = flatFormValues(original);
     return HANDOVER_FIELDS.includes(key) ? hasHandoverAnswer(row) : !isBlankAnswer(row[key]);
 }
 
-module.exports = { PPT_FORM_FIELDS, HANDOVER_FIELDS, flatFormValues, isBlankAnswer, pptFormIssues, pptFieldRequired, pptFormSnapshot, sameFormAnswer };
+module.exports = { PPT_FORM_FIELDS, HANDOVER_FIELDS, BTS_OPTIONAL_FIELDS, isBtsWarehouse, flatFormValues, isBlankAnswer, pptFormIssues, pptFieldRequired, pptFormSnapshot, sameFormAnswer };

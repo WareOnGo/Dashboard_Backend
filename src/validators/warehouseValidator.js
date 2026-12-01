@@ -4,6 +4,7 @@ const BaseValidator = require('./baseValidator');
 const { reviewDateSchema, expectedAvailabilitySchema } = require('../utils/availabilityReview');
 const { parseHandoverDate, parseHandoverLeadValue } = require('../utils/handoverTiming');
 const { expectedFormValuesSchema } = require('../utils/formChanges');
+const { isBtsWarehouse, isBlankAnswer, pptFormIssues } = require('../utils/pptFormPolicy');
 const { FILE_UPLOAD } = require('../utils/constants');
 const { referencesSchema } = require('../utils/voiceNotes');
 const { parseIdList, MAX_ID_LIST } = require('../utils/warehouseSearchRanking');
@@ -59,7 +60,7 @@ class WarehouseValidator extends BaseValidator {
     /**
      * Schema for creating a warehouse
      */
-    static createWarehouseSchema = z.object({
+    static warehouseFieldsSchema = z.object({
         // Required fields
         warehouseType: z.string().min(1, "warehouseType is required"),
         address: z.string().min(1, "address is required"),
@@ -71,8 +72,10 @@ class WarehouseValidator extends BaseValidator {
         contactPerson: z.string().min(1, "contactPerson is required"),
         contactNumber: z.string().min(1, "contactNumber is required"),
         totalSpaceSqft: z.array(z.number().int()).min(1, "totalSpaceSqft is required"),
-        compliances: z.string().min(1, "compliances is required"),
-        ratePerSqft: z.string().min(1, "ratePerSqft is required"),
+        // These database columns are non-null text. BTS may leave them unanswered;
+        // normalize blanks without inventing a rate or a compliance answer.
+        compliances: z.string().nullish().transform(value => value ?? ''),
+        ratePerSqft: z.string().nullish().transform(value => value ?? ''),
         uploadedBy: z.string().min(1, "uploadedBy is required"),
         
         // Optional/Nullable fields
@@ -186,10 +189,27 @@ class WarehouseValidator extends BaseValidator {
         warehouseData: this.warehouseDataSchema,
     });
 
+    static createWarehouseSchema = this.warehouseFieldsSchema.superRefine((data, ctx) => {
+        if (isBtsWarehouse(data)) {
+            for (const issue of pptFormIssues(null, data)) ctx.addIssue({ code: 'custom', ...issue });
+            for (const key of ['contactPerson', 'contactNumber', 'uploadedBy', 'city', 'state']) {
+                if (isBlankAnswer(data[key])) ctx.addIssue({ code: 'custom', path: [key], message: `${key} is required` });
+            }
+        } else {
+            for (const key of ['ratePerSqft', 'compliances']) {
+                if (isBlankAnswer(data[key])) ctx.addIssue({ code: 'custom', path: [key], message: `${key} is required` });
+            }
+        }
+    });
+
     /**
      * Schema for updating a warehouse (all fields are optional)
      */
-    static updateWarehouseSchema = this.createWarehouseSchema.partial().extend({
+    // Type-dependent update requirements run against the stored row in formChanges.
+    static updateWarehouseSchema = this.warehouseFieldsSchema.partial().extend({
+        // A partial update must never synthesize a blank for an omitted column.
+        compliances: z.string().nullable().optional(),
+        ratePerSqft: z.string().nullable().optional(),
         // Request-only snapshot; never persisted or copied into staging columns.
         expectedAvailability: expectedAvailabilitySchema.optional(),
         expectedFormValues: expectedFormValuesSchema.optional(),

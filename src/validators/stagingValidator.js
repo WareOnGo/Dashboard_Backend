@@ -36,11 +36,14 @@ class StagingValidator {
 
     /**
      * Generic webhook ingest body (POST /api/staging/ingest). Relaxed accept-and-store:
-     * every field is optional (createWarehouseSchema.partial()) so partial/messy payloads
+     * every field is optional so partial/messy payloads
      * are stored for review rather than bounced at the door. The submission is re-validated
      * strictly with createWarehouseSchema at approval before it can reach the master table.
      */
-    static ingestSchema = WarehouseValidator.createWarehouseSchema.partial();
+    static ingestSchema = WarehouseValidator.warehouseFieldsSchema.partial().extend({
+        compliances: z.string().nullable().optional(),
+        ratePerSqft: z.string().nullable().optional(),
+    });
 }
 
 module.exports = StagingValidator;

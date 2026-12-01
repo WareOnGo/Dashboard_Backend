@@ -1,5 +1,5 @@
 const { z } = require('zod');
-const { PPT_FORM_FIELDS, HANDOVER_FIELDS, flatFormValues, pptFormIssues, sameFormAnswer } = require('./pptFormPolicy');
+const { PPT_FORM_FIELDS, HANDOVER_FIELDS, BTS_OPTIONAL_FIELDS, isBtsWarehouse, isBlankAnswer, flatFormValues, pptFormIssues, sameFormAnswer } = require('./pptFormPolicy');
 const AVAILABILITY_DETAIL_FIELDS = [{ key: 'status' }, { key: 'lockInDate' }];
 const COORDINATES = ['latitude', 'longitude'];
 const sameCoordinate = (a, b) => (a ?? null) === (b ?? null);
@@ -10,8 +10,11 @@ const formValidationError = issues => Object.assign(new Error(issues[0].message)
 // Snapshots may contain old missing/legacy answers. They are typed values, never
 // Prisma predicates, and are request-only metadata, not warehouse columns.
 const expectedFormValuesSchema = z.object({
-    ...Object.fromEntries(PPT_FORM_FIELDS.map(field => [field.key, (field.kind === 'boolean' ? z.boolean()
-        : field.kind === 'areas' ? z.array(z.number().int()) : z.string()).nullable()])),
+    ...Object.fromEntries(PPT_FORM_FIELDS.map(field => {
+        const schema = (field.kind === 'boolean' ? z.boolean()
+            : field.kind === 'areas' ? z.array(z.number().int()) : z.string()).nullable();
+        return [field.key, field.snapshotOptional ? schema.optional() : schema];
+    })),
     handoverType: z.enum(['FIXED', 'VARIABLE']).nullable(),
     handoverDate: z.union([z.string(), z.date()]).nullable(),
     handoverLeadValue: z.number().int().nullable(),
@@ -55,7 +58,8 @@ function prepareCoordinates(original, edits, expected, staged) {
 function prepareFormUpdate(original, edits, expected, { staged = false } = {}) {
     const read = flatFormValues(original), patch = flatFormValues(edits);
     const guardedDetails = AVAILABILITY_DETAIL_FIELDS.filter(field => expected != null && Object.hasOwn(expected, field.key));
-    const touched = [...PPT_FORM_FIELDS, ...guardedDetails].filter(field => Object.hasOwn(patch, field.key));
+    const touched = [...PPT_FORM_FIELDS, ...guardedDetails].filter(field => Object.hasOwn(patch, field.key)
+        && (!field.snapshotOptional || Object.hasOwn(expected || {}, field.key)));
     const timingTouched = HANDOVER_FIELDS.some(key => Object.hasOwn(patch, key));
     const coordinatesTouched = COORDINATES.some(key => Object.hasOwn(patch, key));
     if (!touched.length && !timingTouched && !coordinatesTouched) return;
@@ -71,6 +75,10 @@ function prepareFormUpdate(original, edits, expected, { staged = false } = {}) {
     };
     for (const field of touched) {
         const key = field.key;
+        // Keep missing mandatory BTS answers in a full-form patch so validation
+        // can request them, even when the browser's baseline was also blank.
+        if (isBtsWarehouse({ ...read, ...patch }) && !BTS_OPTIONAL_FIELDS.includes(key)
+            && isBlankAnswer(patch[key]) && isBlankAnswer(read[key])) continue;
         if (sameAnswer(key, patch[key], expected[key]) || sameAnswer(key, patch[key], read[key])) remove(field);
         else if (!sameAnswer(key, read[key], expected[key])) throw formConflict();
     }
@@ -78,7 +86,9 @@ function prepareFormUpdate(original, edits, expected, { staged = false } = {}) {
     if (timingTouched) {
         const intended = { ...expected, ...Object.fromEntries(HANDOVER_FIELDS.filter(key => Object.hasOwn(patch, key)).map(key => [key, patch[key]])) };
         const equalTiming = (a, b) => HANDOVER_FIELDS.every(key => sameFormAnswer(key, a[key], b[key]));
-        if (equalTiming(intended, expected) || equalTiming(intended, read)) HANDOVER_FIELDS.forEach(key => { delete edits[key]; });
+        const missingBtsTiming = isBtsWarehouse({ ...read, ...patch }) && pptFormIssues(read, edits)
+            .some(issue => HANDOVER_FIELDS.includes(issue.path[0]));
+        if (!missingBtsTiming && (equalTiming(intended, expected) || equalTiming(intended, read))) HANDOVER_FIELDS.forEach(key => { delete edits[key]; });
         else if (!equalTiming(read, expected)) throw formConflict();
     }
     if (!staged && edits.warehouseData && !Object.keys(edits.warehouseData).length) delete edits.warehouseData;
@@ -89,6 +99,9 @@ function prepareFormUpdate(original, edits, expected, { staged = false } = {}) {
 async function validateFormChanges(original, edits) {
     const issues = pptFormIssues(original, edits);
     if (issues.length) throw formValidationError(issues);
+    for (const key of ['ratePerSqft', 'compliances']) {
+        if (Object.hasOwn(edits, key) && edits[key] == null) edits[key] = '';
+    }
     if (typeof edits.googleLocation === 'string') edits.googleLocation = edits.googleLocation.trim();
     return null;
 }
@@ -98,14 +111,19 @@ async function validateFormChanges(original, edits) {
 function formUpdateGuard(original, edits, { staged = false } = {}) {
     const before = flatFormValues(original), patch = flatFormValues(edits);
     const root = {}, nested = {};
+    const btsChanged = Object.hasOwn(patch, 'warehouseType') && isBtsWarehouse(before) !== isBtsWarehouse({ ...before, ...patch });
     for (const field of [...PPT_FORM_FIELDS, ...AVAILABILITY_DETAIL_FIELDS]) {
-        if (!Object.hasOwn(patch, field.key)) continue;
+        if (!Object.hasOwn(patch, field.key) && !(btsChanged && PPT_FORM_FIELDS.includes(field))) continue;
         const value = before[field.key] ?? null;
         (field.nested && !staged ? nested : root)[field.key] = Array.isArray(value) ? { equals: value } : value;
     }
-    if (HANDOVER_FIELDS.some(key => Object.hasOwn(patch, key))) {
+    if (btsChanged || HANDOVER_FIELDS.some(key => Object.hasOwn(patch, key))) {
         for (const key of HANDOVER_FIELDS) root[key] = before[key] ?? null;
     }
+    // Requiredness depends on the type read during validation. A concurrent type
+    // switch must not permit a clear that is only valid for BTS.
+    if (Object.keys(patch).some(key => BTS_OPTIONAL_FIELDS.includes(key) || ['land_parcel_size', 'listing_type'].includes(key))
+        || (isBtsWarehouse(before) && Object.keys(root).length)) root.warehouseType = before.warehouseType;
     if (Object.hasOwn(edits, 'googleLocation') || COORDINATES.some(key => Object.hasOwn(patch, key))) {
         // A Maps lookup happens outside the transaction. Protect the coordinate
         // pair it replaces as well as the URL, including a missing data row.

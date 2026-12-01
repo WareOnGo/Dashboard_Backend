@@ -1,14 +1,24 @@
 # Warehouse form rollout
 
-The Scout and dashboard forms and their API routes always enforce the required PPT v3 answers, including Land Type and Google Location. There is no environment flag or activation step. Existing blanks and unchanged legacy formats remain saveable; saved answers cannot be cleared. Measurements still use the existing string columns, for example `50 feet`; this release needs no schema migration.
+The Scout and dashboard forms and their API routes enforce the required PPT v3 answers, with the BTS exceptions below. There is no environment flag or activation step. Outside those exceptions, existing blanks and unchanged legacy formats remain saveable; saved answers cannot be cleared. Measurements still use the existing string columns, for example `50 feet`; this release needs no schema migration.
 
-Google pin verification is deferred. Scout/dashboard creation and edits do not wait for Google requests. Partner ingest keeps its existing coordinate enrichment.
+Google pin verification is deferred on new Scout/dashboard submissions. Editing an existing Maps URL refreshes its coordinates before saving; unresolved links block that edit. Unchanged URLs do not trigger a lookup. Partner ingest keeps its existing coordinate enrichment.
 
 Release the backend with both updated frontends. Older clients cannot submit incomplete new records and need to reload to edit protected answers with the required snapshot. Let users finish or copy unfinished entries before refreshing: the dashboard does not persist unfinished edits across reloads.
 
 Tests cover rejected incomplete new submissions, preserved legacy edits, international contact numbers, unit display and saving while Maps is unavailable.
 
-## PPT v3 requirements
+## BTS requirements
+
+When Warehouse Type is BTS, Rate per sq ft, Compliances, Clear Height, Plinth Height, Number of Docks, Canopy Type, Flooring Type, Floor Strength, Ventilation Type, Power, Washroom Count, Fire NOC Available and Fire Safety Measures are optional. They stay visible, can be cleared intentionally, and still validate supplied values. Switching types never erases answers.
+
+Land Parcel Size becomes mandatory for BTS. Listing Type, contact person and number, Address/State/City, Google Location URL, Land Type, Warehouse Type and Offered Area remain mandatory. Scout still requires Employee ID; the dashboard records the authenticated user. Handover remains mandatory; both modes remain available.
+
+New submissions, full BTS form edits and BTS approvals require these answers. Unrelated partial edits, including availability-only saves, leave untouched legacy site details alone. Switching a saved BTS to another type revalidates the resulting requirements even for previously blank specifications. Conditional writes guard the warehouse type and dependent answers against concurrent changes.
+
+Unanswered rate and compliances use empty strings in their existing non-null text columns; nullable building specifications remain null. No schema migration, backfill or fabricated zero/No answers are needed. Updated snapshots add land parcel size, listing type and compliances; these keys are optional for older client snapshots. Deploy the backend before or alongside both client updates.
+
+## PPT v3 requirements outside BTS
 
 The dashboard and Scout forms now also require the PPT v3 specification answers on new submissions:
 

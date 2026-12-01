@@ -9,6 +9,7 @@ const StagedWarehouseModel = require('../../src/models/stagedWarehouseModel');
 const StagingService = require('../../src/services/stagingService');
 const WarehouseValidator = require('../../src/validators/warehouseValidator');
 const { completePptForm, requiredPaths, patchForPath } = require('../fixtures/pptForm');
+const { btsForm } = require('../fixtures/btsForm');
 const { formUpdateGuard } = require('../../src/utils/formChanges');
 const { pptFormSnapshot } = require('../../src/utils/pptFormPolicy');
 const schema = 'behavior_qa_' + randomBytes(8).toString('hex');
@@ -37,6 +38,35 @@ const editMaster = async (id, edits, original) => service.updateWarehouse(id,
     { expectedFormValues: pptFormSnapshot(original || await model.findById(id)), ...edits });
 const editStaged = async (id, edits, original) => staging.editSubmission(id,
     { expectedFormValues: pptFormSnapshot(original || await stagedModel.findByStagedId(id)), ...edits });
+
+test('BTS blanks survive staging, approval, reopen and clearing without a database migration', async () => {
+    const data = service.applyCreateBusinessRules(WarehouseValidator.validateCreateOrThrow(btsForm()));
+    const row = await staged(data);
+    expect(row).toMatchObject({ ratePerSqft: '', compliances: '', clearHeightFt: null, fireNocAvailable: null });
+    const master = await staging.approveSubmission(row.id, { email: 'reviewer@example.test' });
+    await editMaster(master.id, { ratePerSqft: '25', clearHeightFt: '30 feet', warehouseData: { fireNocAvailable: false } });
+    await editMaster(master.id, { ratePerSqft: null, clearHeightFt: null, warehouseData: { fireNocAvailable: null } });
+    expect(await model.findById(master.id)).toMatchObject({ warehouseType: 'BTS', ratePerSqft: '', compliances: '',
+        clearHeightFt: null, WarehouseData: { fireNocAvailable: null } });
+    await expect(editMaster(master.id, { warehouseType: 'PEB' })).rejects.toMatchObject({ statusCode: 400 });
+    await editMaster(master.id, { ...completePptForm(), handoverLeadValue: 9, handoverLeadUnit: 'MONTHS' });
+    expect(await model.findById(master.id)).toMatchObject({ warehouseType: 'PEB', ratePerSqft: '25', clearHeightFt: '30 feet' });
+});
+
+test.each([false, true])('a concurrent switch away from BTS prevents clearing a now-required field (staged=%s)', async pending => {
+    const data = { ...input(), warehouseType: 'BTS', land_parcel_size: '2 acres' };
+    const row = pending ? await staged(data) : await model.create(data);
+    const read = pending ? stagedModel.findByStagedId.bind(stagedModel) : model.findById.bind(model);
+    jest.spyOn(pending ? stagedModel : model, pending ? 'findByStagedId' : 'findById').mockImplementationOnce(async (...args) => {
+        const old = await read(...args);
+        await (pending ? db.stagedWarehouse : db.warehouse).update({ where: { id: row.id }, data: { warehouseType: 'PEB' } });
+        return old;
+    });
+    const edits = { expectedFormValues: pptFormSnapshot(row), clearHeightFt: null };
+    await expect(pending ? staging.editSubmission(row.id, edits) : service.updateWarehouse(row.id, edits))
+        .rejects.toMatchObject({ statusCode: 409, code: 'FORM_FIELDS_CHANGED' });
+    expect(await read(row.id)).toMatchObject({ warehouseType: 'PEB', clearHeightFt: '30 feet' });
+});
 
 test('submission, staged correction, approval and master edits preserve complete answers', async () => {
     const row = await staged(input());

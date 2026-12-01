@@ -56,7 +56,7 @@ test('a handover mode switch checks both active and retained timing from the bro
 test('snapshots and their atomic guard apply without rollout configuration', () => {
     const original = completePptForm(), patch = { clearHeightFt: '40 feet' };
     prepareFormUpdate(original, patch, pptFormSnapshot(original));
-    expect(formUpdateGuard(original, patch)).toEqual({ clearHeightFt: original.clearHeightFt });
+    expect(formUpdateGuard(original, patch)).toEqual({ clearHeightFt: original.clearHeightFt, warehouseType: original.warehouseType });
     expect(() => prepareFormUpdate({ ...original, clearHeightFt: '35 feet' }, copy(patch), pptFormSnapshot(original)))
         .toThrow(expect.objectContaining({ statusCode: 409 }));
     expect(() => prepareFormUpdate(original, copy(patch))).toThrow(expect.objectContaining({ statusCode: 409 }));

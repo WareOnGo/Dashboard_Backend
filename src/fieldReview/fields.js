@@ -150,18 +150,19 @@ const patchFor = (key, value) => key === 'media' ? mediaPatch(value) : ['handove
 };
 function parseValue(key, value) {
   if (!Object.hasOwn(byKey, key)) throw new Error('Unknown review field');
+  if (value === undefined) throw new Error('A proposed value is required');
   if (key === 'media') return parseMedia(value);
   let parsed;
   if (key === 'availabilityReview') {
     // Require both parts explicitly. A missing date must never inherit evidence
     // for a different availability answer, and approval always writes the pair.
-    parsed = WarehouseValidator.createWarehouseSchema.pick({ availability: true, availabilityLastReviewedOn: true }).required().strict().parse(value);
+    parsed = WarehouseValidator.warehouseFieldsSchema.pick({ availability: true, availabilityLastReviewedOn: true }).required().strict().parse(value);
     parsed.availability = parsed.availability?.trim() || null;
     if (parsed.availability?.length > 10000) throw new Error('Value is too long');
     validateReviewAvailability(parsed);
     parsed.availabilityLastReviewedOn = dateValue(parsed.availabilityLastReviewedOn);
   } else if (key === 'handover') {
-    const schema = WarehouseValidator.createWarehouseSchema.pick(Object.fromEntries(handoverKeys.map(k => [k, true]))).strict();
+    const schema = WarehouseValidator.warehouseFieldsSchema.pick(Object.fromEntries(handoverKeys.map(k => [k, true]))).strict();
     parsed = schema.parse(value);
     // Match the warehouse editor: handover timing can be unconfirmed/cleared,
     // and switching modes preserves the inactive mode's values.
@@ -173,7 +174,7 @@ function parseValue(key, value) {
     if (numericKeys.has(key)) z.number().finite().nullable().parse(value);
     if (typeof value === 'string') value = value.trim();
     const leaf = key.split('.').at(-1);
-    const shape = key.startsWith('warehouseData.') ? WarehouseValidator.warehouseDataSchema.shape : WarehouseValidator.createWarehouseSchema.shape;
+    const shape = key.startsWith('warehouseData.') ? WarehouseValidator.warehouseDataSchema.shape : WarehouseValidator.warehouseFieldsSchema.shape;
     parsed = shape[leaf].parse(value);
     if (parsed === undefined) throw new Error('A proposed value is required');
     if (key === 'zone' && !parsed) throw new Error('Zone cannot be cleared.');
