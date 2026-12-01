@@ -56,3 +56,9 @@ net.Socket.prototype.connect = function (...args) {
   return originalConnect.apply(this, args);
 };
 global.fetch = jest.fn(async () => { throw new Error('Unmocked fetch blocked in tests'); });
+// Runtime admission is coordinated through PostgreSQL. Unit/service tests use
+// their explicit HTTP fixtures; the real gate and transport have isolated tests.
+jest.mock('../src/utils/googleMaps/http', () => ({
+  ...jest.requireActual('../src/utils/googleMaps/http'),
+  mapsFetch: (...args) => global.fetch(...args),
+}));

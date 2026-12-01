@@ -10,10 +10,13 @@ const locationCheckRateLimiter = rateLimit({
     standardHeaders: true, legacyHeaders: false,
 });
 
-const sendFailure = (res, error) => res.status(error.statusCode || 503).json({
-    error: 'Location validation failed', message: error.message,
-    details: { issues: error.issues || [{ path: ['googleLocation'], message: error.message }] },
-});
+const sendFailure = (res, error) => {
+    if (error.retryAfterSeconds) res.set('Retry-After', String(error.retryAfterSeconds));
+    return res.status(error.statusCode || 503).json({
+        error: 'Location validation failed', message: error.message,
+        details: { issues: error.issues || [{ path: ['googleLocation'], message: error.message }] },
+    });
+};
 
 async function resolveFormLocation(req, res) {
     try { res.json(await resolvePin(req.body?.googleLocation)); }

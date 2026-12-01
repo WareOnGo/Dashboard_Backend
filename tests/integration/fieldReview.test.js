@@ -1017,7 +1017,7 @@ test('nested corrections record the admin while no-change verification preserves
   expect((await live()).lastEditedBy).toBe('previous@example.test');
 });
 
-test.each([admin, other])('coordinates refresh derived micro-markets for $email; a Maps URL correction changes only the URL', async verifier => {
+test.each([admin, other])('coordinates and Maps URL corrections refresh the pin and derived micro-markets for $email', async verifier => {
   await db.verifiedNumber.update({ where: { id: 3 }, data: { reviewerAccess: true } });
   await db.warehouseData.create({
     data: {
@@ -1047,9 +1047,68 @@ test.each([admin, other])('coordinates refresh derived micro-markets for $email;
     where: {
       warehouseId: 4821
     }
-  })).latitude).toBe(19.5);
+  }))).toMatchObject({ latitude: 20, longitude: 74 });
+  expect(tagging.getPolygons).toHaveBeenCalledTimes(2);
   expect((await live()).googleLocation).toBe('https://www.google.com/maps?q=20,74');
   expect((await service.detail(r.id, admin)).flags[0].status).toBe('VERIFIED');
+});
+
+test('a failed Maps URL correction preserves the current URL, pin and awaiting-review status', async () => {
+  await db.warehouseData.create({ data: { warehouseId: 4821, latitude: 19, longitude: 73 } });
+  const before = (await live()).googleLocation;
+  let r = await create(['googleLocation']);
+  r = await submit(r, 0, { proposedValue: 'https://maps.app.goo.gl/unavailable' });
+  const lookup = jest.spyOn(global, 'fetch').mockRejectedValue(new Error('network unavailable'));
+  try {
+    await expect(service.decide(r.id, r.flags[0].id, decision(r.flags[0]), admin))
+      .rejects.toMatchObject({ code: 'LOCATION_RESOLUTION_FAILED', status: 503 });
+    expect((await live()).googleLocation).toBe(before);
+    expect(await db.warehouseData.findUnique({ where: { warehouseId: 4821 } })).toMatchObject({ latitude: 19, longitude: 73 });
+    expect((await service.detail(r.id, admin)).flags[0].status).toBe('AWAITING_ADMIN');
+  } finally { lookup.mockRestore(); }
+});
+
+test('Maps resolution takes no write lock and rejects a concurrent coordinate correction', async () => {
+  await db.warehouseData.create({ data: { warehouseId: 4821, latitude: 19, longitude: 73 } });
+  const before = (await live()).googleLocation;
+  let r = await create(['googleLocation']);
+  r = await submit(r, 0, { proposedValue: 'https://maps.app.goo.gl/changed' });
+  const lookup = jest.spyOn(global, 'fetch').mockImplementation(async () => {
+    await db.$transaction(async tx => {
+      await tx.$executeRawUnsafe("SET LOCAL lock_timeout = '500ms'");
+      await tx.$queryRawUnsafe('SELECT id FROM "Warehouse" WHERE id=4821 FOR UPDATE');
+      await tx.warehouseData.update({ where: { warehouseId: 4821 }, data: { latitude: 21 } });
+    });
+    return new Response(null, { status: 302, headers: { location: 'https://www.google.com/maps?q=20,74' } });
+  });
+  try {
+    await expect(service.decide(r.id, r.flags[0].id, decision(r.flags[0]), admin)).rejects.toMatchObject({ code: 'CURRENT_CHANGED' });
+    expect((await live()).googleLocation).toBe(before);
+    expect(await db.warehouseData.findUnique({ where: { warehouseId: 4821 } })).toMatchObject({ latitude: 21, longitude: 73 });
+  } finally { lookup.mockRestore(); }
+});
+
+test('targeted Maps repair writes the pin, derived tags and audit atomically and can resume safely', async () => {
+  const { applyRepair } = require('../../scripts/repairEditedMapsLocations');
+  const warehouse = await live();
+  const item = { id: 4821, auditId: randomUUID(), googleLocation: warehouse.googleLocation,
+    before: { latitude: null, longitude: null, micromarket: warehouse.micromarket },
+    after: { latitude: 19, longitude: 73, micromarket: ['Fixture market'] },
+    evidence: { mapsEditEvents: [{ id: 'fixture', from: 'old', to: warehouse.googleLocation }], method: 'explicit_pin' } };
+  expect(await applyRepair(db, item)).toBe('APPLIED');
+  expect(await db.warehouseData.findUnique({ where: { warehouseId: 4821 } })).toMatchObject({ latitude: 19, longitude: 73 });
+  expect(await live()).toMatchObject({ googleLocation: warehouse.googleLocation, micromarket: ['Fixture market'] });
+  expect(await db.auditLog.count({ where: { id: item.auditId } })).toBe(1);
+  expect(await applyRepair(db, item)).toBe('ALREADY_APPLIED');
+  expect(await applyRepair(db, { ...item, auditId: randomUUID() })).toBe('SKIPPED_CONCURRENT_CHANGE');
+  const next = { ...item, auditId: randomUUID(), before: item.after, after: { latitude: 20, longitude: 74, micromarket: [] } };
+  const failing = { $transaction: run => db.$transaction(tx => run(new Proxy(tx, { get(target, key) {
+    if (key === 'auditLog') return { findUnique: () => null, create: () => { throw new Error('audit unavailable'); } };
+    return target[key];
+  } }))) };
+  await expect(applyRepair(failing, next)).rejects.toThrow('audit unavailable');
+  expect(await db.warehouseData.findUnique({ where: { warehouseId: 4821 } })).toMatchObject({ latitude: 19, longitude: 73 });
+  expect((await live()).micromarket).toEqual(['Fixture market']);
 });
 test('an ambiguous inactive identity cannot be offered as a new assignee', async () => {
   await db.verifiedNumber.create({

@@ -19,6 +19,7 @@ const { resolveTags } = require('../utils/microMarketGeometry');
 const { editorIdentity } = require('../utils/editorIdentity');
 const { lastEditors } = require('./lastEditors');
 const { validateFormChanges } = require('../utils/formChanges');
+const { refreshCoordinates } = require('../utils/googleMaps/refreshCoordinates');
 const WarehouseModel = require('../models/warehouseModel');
 const WarehouseService = require('../services/warehouseService');
 const { mimeKind, kinds: mediaKinds, warehouseMedia } = require('./media');
@@ -723,8 +724,34 @@ class FieldReviewService {
       };
     });
   }
+  async prepareLocationChange(reviewId, flagId, body, user) {
+    if (body.choice === 'CURRENT') return null;
+    const target = await this.db.warehouseFieldFlag.findFirst({ where: { id: flagId, reviewId }, select: { fieldKey: true } });
+    if (target?.fieldKey !== 'googleLocation') return null;
+    const prepared = await this.db.$transaction(async tx => {
+      const actor = await this.actor(tx, user, true), review = await this.getReview(tx, reviewId, actor);
+      const warehouse = await this.warehouse(tx, review.warehouseId);
+      assertWarehouseAccess(actor, warehouse);
+      const flag = review.flags.find(item => item.id === flagId);
+      // Stale requests and idempotent retries are handled by the locked mutation.
+      if (!flag || flag.version !== body.version || flag.status !== 'AWAITING_ADMIN' || review.closedAt
+        || await this.version(tx, warehouse.id, flag.fieldKey) !== body.currentVersion) return null;
+      const selected = body.choice === 'BASELINE' ? flag.baselineValue : flag.proposedValue;
+      if (sameValue(selected, warehouse.googleLocation, 'googleLocation')) return null;
+      let googleLocation;
+      try { googleLocation = parseValue('googleLocation', selected); }
+      catch (error) { fail(400, 'INVALID_FIELD_VALUE', error.message); }
+      return { original: warehouse, patch: { googleLocation } };
+    }, { isolationLevel: 'RepeatableRead' });
+    if (prepared) {
+      try { await refreshCoordinates(prepared.original, prepared.patch); }
+      catch (error) { fail(error.statusCode || 503, 'LOCATION_RESOLUTION_FAILED', error.message); }
+    }
+    return prepared;
+  }
   async decide(reviewId, flagId, body, user) {
     await this.checkMediaUploads(reviewId, flagId, body, user, true);
+    const locationChange = await this.prepareLocationChange(reviewId, flagId, body, user);
     // Prepare polygon data before taking warehouse locks. Fetching it through a
     // second database connection inside the transaction can exhaust the pool.
     // Coordinates themselves are still read and compared under the write lock.
@@ -733,7 +760,7 @@ class FieldReviewService {
       const field = await this.db.warehouseFieldFlag.findFirst({
         where: { id: flagId, reviewId }, select: { fieldKey: true }
       });
-      if (['warehouseData.latitude', 'warehouseData.longitude'].includes(field?.fieldKey)) {
+      if (locationChange || ['warehouseData.latitude', 'warehouseData.longitude'].includes(field?.fieldKey)) {
         await this.actor(this.db, user, true);
         try { polygons = await this.microMarketService.getPolygons(); }
         catch { fail(503, 'LOCATION_TAGS_UNAVAILABLE', 'Location areas could not be loaded. Retry verification. No values have changed.'); }
@@ -768,22 +795,31 @@ class FieldReviewService {
         catch (e) { fail(400, 'INVALID_FIELD_VALUE', e.issues?.[0]?.message || e.message); }
         await tx.$queryRawUnsafe("SELECT set_config('wareongo.actor_email',$1,true),set_config('wareongo.edit_source','Field review verification',true)", actor.email);
         const patch = patchFor(flag.fieldKey, final);
+        if (flag.fieldKey === 'googleLocation') {
+          if (!locationChange || locationChange.patch.googleLocation !== final
+            || ['latitude', 'longitude'].some(key => (locationChange.original.WarehouseData?.[key] ?? null) !== (warehouse.WarehouseData?.[key] ?? null))) {
+            fail(409, 'CURRENT_CHANGED', 'The location changed during verification. Refresh and retry.');
+          }
+          Object.assign(patch, locationChange.patch);
+        }
         // Handover and Availability/Last reviewed are explicit compound fields.
         // Both parts of the availability pair are written in this one update.
         if (patch.warehouseData) {
+          const { warehouseData, ...warehouseFields } = patch;
           const updated = await tx.warehouseData.upsert({
             where: {
               warehouseId: warehouse.id
             },
             create: {
               warehouseId: warehouse.id,
-              ...patch.warehouseData
+              ...warehouseData
             },
-            update: patch.warehouseData
+            update: warehouseData
           });
           await tx.warehouse.update({
             where: { id: warehouse.id },
             data: {
+              ...warehouseFields,
               lastEditedBy: editorIdentity(actor),
               ...(polygons ? { micromarket: resolveTags(polygons, updated.latitude, updated.longitude) } : {})
             }

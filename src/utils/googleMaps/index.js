@@ -10,22 +10,20 @@ const {
 /**
  * Geocode a single Google Maps URL to coordinates.
  *
- * Warms up a browser-like session (best-effort) and resolves the URL,
- * including shortened share links. Returns just lat/lng; both are null
- * when no coordinates could be extracted.
+ * Uses the same strict resolver, cache and request throttle as update/preview.
+ * Returns nulls on failure so new submissions remain best-effort.
  *
  * @param {string} url - any Google Maps URL (full, share, or shortened)
  * @returns {Promise<{lat: number|null, lng: number|null}>}
  */
 async function geocodeUrl(url) {
   try {
-    await warmUpSession();
+    const { latitude: lat, longitude: lng } = await require('./resolvePin').resolvePin(url);
+    return { lat, lng };
   } catch {
-    // best-effort; direct URL parsing still works without a warm session
+    // Creation remains best-effort, using the same strict, throttled resolver.
+    return { lat: null, lng: null };
   }
-
-  const { lat, lng } = await extractCoordinatesFromUrl(url);
-  return { lat, lng };
 }
 
 module.exports = {

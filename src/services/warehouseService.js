@@ -5,6 +5,7 @@ const { computeChanges } = require('../utils/auditDiff');
 const { editorIdentity } = require('../utils/editorIdentity');
 const { prepareAvailabilityUpdate, validateReviewAvailability } = require('../utils/availabilityReview');
 const { rankWarehouses, parseIdList } = require('../utils/warehouseSearchRanking');
+const { refreshCoordinates } = require('../utils/googleMaps/refreshCoordinates');
 
 /** Server-side pagination defaults for the warehouse list. */
 const DEFAULT_PAGE_SIZE = 20;
@@ -51,7 +52,10 @@ class WarehouseService extends BaseService {
         if (!this.microMarketService) return payload;
 
         const { latitude, longitude } = payload?.warehouseData || {};
-        if (latitude == null || longitude == null) return payload;
+        if (latitude == null || longitude == null) {
+            if (['latitude', 'longitude'].every(key => Object.hasOwn(payload?.warehouseData || {}, key))) payload.micromarket = [];
+            return payload;
+        }
 
         payload.micromarket = await this.microMarketService.tagsForPoint(latitude, longitude);
         return payload;
@@ -347,6 +351,7 @@ class WarehouseService extends BaseService {
             const { validateFormChanges, formUpdateGuard, prepareFormUpdate } = require('../utils/formChanges');
             prepareFormUpdate(existing, validatedData, expectedFormValues);
             await validateFormChanges(existing, validatedData);
+            await refreshCoordinates(existing, validatedData);
 
             // Apply business rules for updates
             const processedData = this.applyUpdateBusinessRules(validatedData);

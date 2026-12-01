@@ -140,6 +140,11 @@ describe('WarehouseService.applyMicroMarketTags', () => {
         await svcWith().applyMicroMarketTags(payload);
         expect(payload).not.toHaveProperty('micromarket');
     });
+    it('clears derived tags when an intentional edit clears the coordinate pair', async () => {
+        const payload = { warehouseData: { latitude: null, longitude: 77 } };
+        await svcWith().applyMicroMarketTags(payload);
+        expect(payload.micromarket).toEqual([]);
+    });
 
     it('leaves the field absent when there is no warehouseData at all', async () => {
         const payload = { ratePerSqft: '30' };

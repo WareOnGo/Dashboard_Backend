@@ -1,4 +1,5 @@
 const { resolveViaCid } = require('./extractor');
+const { mapsFetch } = require('./http');
 
 const GOOGLE_DOMAINS = new Set(['google.com', 'google.co.in', 'google.co.uk', 'google.com.au',
     'google.ca', 'google.de', 'google.fr', 'google.co.jp', 'google.com.sg', 'google.ae']);
@@ -28,8 +29,23 @@ const pair = value => {
     const match = value?.trim().match(/^(-?\d+(?:\.\d+)?),\s*(-?\d+(?:\.\d+)?)$/);
     return match ? { lat: Number(match[1]), lng: Number(match[2]) } : null;
 };
-const placeData = url => decodeURIComponent(url.pathname).match(/\/data=([^/]+)(?:\/|$)/)?.[1]
-    || url.searchParams.get('data') || '';
+function placeData(url) {
+    // Isolate the segment before decoding. Decode an encoded outer envelope
+    // once, leaving escapes inside thumbnail URLs as data rather than pin markers.
+    let raw = url.pathname.match(/\/data=([^/]+)(?:\/|$)/)?.[1];
+    if (!raw) {
+        const values = url.search.slice(1).split('&').filter(part => part.split('=')[0] === 'data');
+        if (values.length > 1) throw fail('This link contains multiple locations. Share just the warehouse pin.');
+        raw = values[0]?.slice(5) || '';
+    }
+    try {
+        const data = /^%21/i.test(raw) ? decodeURIComponent(raw) : raw;
+        // encodeURIComponent leaves ! intact while escaping the feature ID's
+        // colon. Decode only that delimiter, never markers inside a thumbnail.
+        return data.replace(/(!1s0x[0-9a-f]+)%3a(?=0x[0-9a-f]+(?:!|$))/ig, '$1:');
+    }
+    catch { throw fail('The Maps link has invalid encoding. Copy the link again.'); }
+}
 
 function directPin(url) {
     let path;
@@ -42,6 +58,14 @@ function directPin(url) {
     }
     if (url.searchParams.get('query_place_id') || url.searchParams.get('cid')) {
         throw fail('This place-ID link cannot be verified. Copy the full place link or share a dropped pin.');
+    }
+    if (url.searchParams.has('ftid')) {
+        if (url.searchParams.getAll('ftid').length !== 1 || !/^0x[0-9a-f]+:0x[0-9a-f]+$/i.test(url.searchParams.get('ftid'))) {
+            throw fail('This link does not identify a single place. Share the warehouse pin.');
+        }
+        // A feature ID identifies the place even when q contains coordinates.
+        // Resolve that place instead of trusting a possibly unrelated query.
+        return null;
     }
     const data = placeData(url);
     const pins = [...data.matchAll(/!3d(-?\d+(?:\.\d+)?)!4d(-?\d+(?:\.\d+)?)(?=!|$)/g)];
@@ -61,7 +85,7 @@ function directPin(url) {
     return null;
 }
 
-async function resolvePin(value, { fetchImpl = fetch, timeoutMs = 8000 } = {}) {
+async function resolveUncached(value, { fetchImpl, timeoutMs = 8000 }) {
     let url = mapsUrl(value);
     const signal = AbortSignal.timeout(timeoutMs);
     try {
@@ -73,7 +97,12 @@ async function resolvePin(value, { fetchImpl = fetch, timeoutMs = 8000 } = {}) {
                 return { latitude: point.lat, longitude: point.lng,
                     mapsUrl: `https://www.google.com/maps/search/?api=1&query=${point.lat},${point.lng}` };
             }
-            const ftid = !shortLink && placeData(url).match(/!1s(0x[0-9a-f]+:0x[0-9a-f]+)(?=!|$)/i)?.[1];
+            const ids = shortLink ? [] : [...new Set([
+                ...[...placeData(url).matchAll(/!1s(0x[0-9a-f]+:0x[0-9a-f]+)(?=!|$)/ig)].map(match => match[1]),
+                ...(url.searchParams.has('ftid') ? [url.searchParams.get('ftid')] : []),
+            ])];
+            if (ids.length > 1) throw fail('This link contains multiple places. Share just the warehouse pin.');
+            const ftid = ids[0];
             if (ftid) {
                 const resolved = await resolveViaCid(ftid, { signal, fetchImpl });
                 if (validCoordinates(resolved)) return { latitude: resolved.lat, longitude: resolved.lng,
@@ -87,7 +116,7 @@ async function resolvePin(value, { fetchImpl = fetch, timeoutMs = 8000 } = {}) {
             await response.body?.cancel();
             if ([301, 302, 303, 307, 308].includes(response.status) && target) {
                 url = mapsUrl(new URL(target, url).toString());
-            } else if (response.status >= 500 || response.status === 429) {
+            } else if (response.status >= 500 || [401, 403, 429].includes(response.status)) {
                 throw fail('Google Maps could not be reached. Please retry.', 503);
             } else break;
         }
@@ -98,4 +127,29 @@ async function resolvePin(value, { fetchImpl = fetch, timeoutMs = 8000 } = {}) {
     throw fail('This link does not identify a location pin. Share a place or drop a pin in Google Maps.');
 }
 
-module.exports = { resolvePin, mapsUrl, directPin };
+function createPinResolver({ fetchImpl = mapsFetch, timeoutMs = 8000, ttlMs = 60000, maxEntries = 256 } = {}) {
+    const cache = new Map(), pending = new Map();
+    return async value => {
+        const key = mapsUrl(value).href;
+        const hit = cache.get(key);
+        if (hit?.expiresAt > Date.now()) return { ...hit.point };
+        cache.delete(key);
+        if (!pending.has(key)) {
+            if (pending.size >= maxEntries) throw fail('Location checks are busy. Please retry shortly.', 503);
+            const task = resolveUncached(key, { fetchImpl, timeoutMs }).then(point => {
+                for (const [url, entry] of cache) if (entry.expiresAt <= Date.now()) cache.delete(url);
+                if (cache.size >= maxEntries) cache.delete(cache.keys().next().value);
+                cache.set(key, { point, expiresAt: Date.now() + ttlMs });
+                return point;
+            }).finally(() => pending.delete(key));
+            pending.set(key, task);
+        }
+        return { ...await pending.get(key) };
+    };
+}
+const sharedResolver = createPinResolver();
+// Explicit transports are for isolated tests/tools; application callers share
+// the same cache, in-flight lookup and globally throttled Google transport.
+const resolvePin = (value, options) => options?.fetchImpl
+    ? resolveUncached(value, options) : sharedResolver(value);
+module.exports = { resolvePin, createPinResolver, mapsUrl, directPin, placeData };

@@ -1,6 +1,8 @@
 const { z } = require('zod');
 const { PPT_FORM_FIELDS, HANDOVER_FIELDS, flatFormValues, pptFormIssues, sameFormAnswer } = require('./pptFormPolicy');
 const AVAILABILITY_DETAIL_FIELDS = [{ key: 'status' }, { key: 'lockInDate' }];
+const COORDINATES = ['latitude', 'longitude'];
+const sameCoordinate = (a, b) => (a ?? null) === (b ?? null);
 const sameAnswer = (key, a, b) => sameFormAnswer(key === 'lockInDate' ? 'handoverDate' : key, a, b);
 const formValidationError = issues => Object.assign(new Error(issues[0].message), {
     name: 'ValidationError', statusCode: 400, issues,
@@ -18,7 +20,35 @@ const expectedFormValuesSchema = z.object({
     // originals so two intentional edits cannot silently overwrite each other.
     status: z.string().nullable().optional(),
     lockInDate: z.union([z.string(), z.date()]).nullable().optional(),
+    latitude: z.number().finite().nullable().optional(),
+    longitude: z.number().finite().nullable().optional(),
 }).strict();
+
+function prepareCoordinates(original, edits, expected, staged) {
+    const before = flatFormValues(original), patch = flatFormValues(edits);
+    const target = staged ? edits : edits.warehouseData;
+    const touched = COORDINATES.filter(key => Object.hasOwn(patch, key));
+    const urlChanged = Object.hasOwn(edits, 'googleLocation') && !sameAnswer('googleLocation', edits.googleLocation, before.googleLocation);
+    const hasBaseline = expected && COORDINATES.every(key => Object.hasOwn(expected, key));
+    const drop = () => touched.forEach(key => { delete target[key]; });
+    // A new URL owns its derived coordinates. Never trust the browser's preview.
+    if (urlChanged) {
+        if (hasBaseline && COORDINATES.some(key => !sameCoordinate(expected[key], before[key]))) throw formConflict();
+        drop(); return;
+    }
+    if (!touched.length) return;
+    if (touched.every(key => sameCoordinate(patch[key], before[key]))) { drop(); return; }
+    if (hasBaseline && touched.every(key => sameCoordinate(patch[key], expected[key]))) { drop(); return; }
+    // Old clients resend the old pin with an unchanged URL. When that URL has
+    // since changed, preserve the new location rather than restoring the old pin.
+    if (!hasBaseline && expected && !sameAnswer('googleLocation', expected.googleLocation, before.googleLocation)) { drop(); return; }
+    if (!hasBaseline || !sameAnswer('googleLocation', expected.googleLocation, before.googleLocation)
+        || COORDINATES.some(key => !sameCoordinate(expected[key], before[key]))) {
+        throw formConflict('The location changed or its original coordinates are missing. Refresh and reopen the form before editing coordinates.');
+    }
+    // Keep the pair together for derived micro-market tagging as well as guards.
+    for (const key of COORDINATES) target[key] = Object.hasOwn(patch, key) ? patch[key] : before[key] ?? null;
+}
 
 // Drop values the user did not edit, and compare intentional edits against the
 // browser's original answers. The later UPDATE guard still closes the DB race.
@@ -27,7 +57,8 @@ function prepareFormUpdate(original, edits, expected, { staged = false } = {}) {
     const guardedDetails = AVAILABILITY_DETAIL_FIELDS.filter(field => expected != null && Object.hasOwn(expected, field.key));
     const touched = [...PPT_FORM_FIELDS, ...guardedDetails].filter(field => Object.hasOwn(patch, field.key));
     const timingTouched = HANDOVER_FIELDS.some(key => Object.hasOwn(patch, key));
-    if (!touched.length && !timingTouched) return;
+    const coordinatesTouched = COORDINATES.some(key => Object.hasOwn(patch, key));
+    if (!touched.length && !timingTouched && !coordinatesTouched) return;
     if (expected == null) {
         throw formConflict('Refresh the list and reopen this form before saving. Its original answers are missing.');
     }
@@ -43,6 +74,7 @@ function prepareFormUpdate(original, edits, expected, { staged = false } = {}) {
         if (sameAnswer(key, patch[key], expected[key]) || sameAnswer(key, patch[key], read[key])) remove(field);
         else if (!sameAnswer(key, read[key], expected[key])) throw formConflict();
     }
+    prepareCoordinates(original, edits, expected, staged);
     if (timingTouched) {
         const intended = { ...expected, ...Object.fromEntries(HANDOVER_FIELDS.filter(key => Object.hasOwn(patch, key)).map(key => [key, patch[key]])) };
         const equalTiming = (a, b) => HANDOVER_FIELDS.every(key => sameFormAnswer(key, a[key], b[key]));
@@ -73,6 +105,13 @@ function formUpdateGuard(original, edits, { staged = false } = {}) {
     }
     if (HANDOVER_FIELDS.some(key => Object.hasOwn(patch, key))) {
         for (const key of HANDOVER_FIELDS) root[key] = before[key] ?? null;
+    }
+    if (Object.hasOwn(edits, 'googleLocation') || COORDINATES.some(key => Object.hasOwn(patch, key))) {
+        // A Maps lookup happens outside the transaction. Protect the coordinate
+        // pair it replaces as well as the URL, including a missing data row.
+        const coordinates = staged ? original : original.WarehouseData || original.warehouseData || {};
+        root.googleLocation = original.googleLocation ?? null;
+        for (const key of COORDINATES) (staged ? root : nested)[key] = coordinates[key] ?? null;
     }
     if (Object.keys(nested).length) {
         root.WarehouseData = { is: original.WarehouseData || original.warehouseData ? nested : null };

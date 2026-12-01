@@ -39,6 +39,7 @@ class ErrorHandler {
         });
 
         if (error.name === 'LocationValidationError') {
+            if (error.retryAfterSeconds) res.set('Retry-After', String(error.retryAfterSeconds));
             return res.status(error.statusCode).json(ErrorHandler.createErrorResponse(
                 error.message, 'LOCATION_VALIDATION_FAILED', req.path, { issues: error.issues },
             ));

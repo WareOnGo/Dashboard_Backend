@@ -62,7 +62,7 @@ describe('warehouse UPDATE audit diff', () => {
     it('records before/after for changed fields and omits untouched ones', async () => {
         const { app, captured } = warehouseApp();
         const res = await request(app).put('/api/warehouses/42').send({
-            expectedFormValues: pptFormSnapshot(WAREHOUSE),
+            expectedFormValues: { ...pptFormSnapshot(WAREHOUSE), latitude: 18.5, longitude: 73.8 },
             city: 'Mumbai',
             ratePerSqft: '30',
             totalSpaceSqft: [10000],                              // unchanged
@@ -126,9 +126,11 @@ describe('warehouse UPDATE audit diff', () => {
     });
 
     it('treats an absent nested relation as empty instead of throwing', async () => {
-        const { app, captured } = warehouseApp({ ...WAREHOUSE, WarehouseData: null });
+        const row = { ...WAREHOUSE, WarehouseData: null };
+        const { app, captured } = warehouseApp(row);
         const res = await request(app).put('/api/warehouses/42')
-            .send({ warehouseData: { latitude: 19.07 } });
+            .send({ expectedFormValues: { ...pptFormSnapshot(row), latitude: null, longitude: null },
+                warehouseData: { latitude: 19.07 } });
         await flushed();
 
         expect(res.status).toBe(200);

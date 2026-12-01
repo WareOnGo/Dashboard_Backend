@@ -2,6 +2,7 @@
 const BaseService = require('./baseService');
 const WarehouseValidator = require('../validators/warehouseValidator');
 const { geocodeUrl } = require('../utils/googleMaps');
+const { refreshCoordinates } = require('../utils/googleMaps/refreshCoordinates');
 const { deriveZone } = require('../utils/deriveZone');
 const { computeChanges } = require('../utils/auditDiff');
 const { editorIdentity } = require('../utils/editorIdentity');
@@ -329,10 +330,11 @@ class StagingService extends BaseService {
             const availabilityGuard = prepareAvailabilityUpdate(row, mapped, expectedAvailability);
             require('../utils/voiceNotes').retainVoiceNotes(mapped, row);
             // Preserve old blanks and reject clearing or stale protected answers.
-            // Saving never waits on Maps resolution.
+            // Resolve a changed URL before writing; never retain the old pin.
             const { validateFormChanges, formUpdateGuard, prepareFormUpdate } = require('../utils/formChanges');
             prepareFormUpdate(row, mapped, expectedFormValues, { staged: true });
             await validateFormChanges(row, mapped);
+            await refreshCoordinates(row, mapped, { staged: true });
             const formGuard = formUpdateGuard(row, mapped, { staged: true });
             const changes = this.computeDiff(row, mapped);
             if (changes.length === 0) {

@@ -24,6 +24,7 @@ test('warehouse updates ignore client-supplied proximity while preserving editab
     const proximity = [{ category: 'aerodrome', roadKm: 0, landmarkName: 'Client override' }];
     await new WarehouseService(model).updateWarehouse(123, {
         city: 'Kanpur', WarehouseProximity: proximity, warehouseProximity: proximity,
+        expectedFormValues: { ...pptFormSnapshot(saved), latitude: null, longitude: null },
         warehouseData: { latitude: 26.45, longitude: 80.35, WarehouseProximity: proximity },
     });
     const [, payload] = model.update.mock.calls[0];

@@ -62,6 +62,17 @@ test('CID lookup is bounded and resolves a place rather than its viewport', asyn
     expect(fetchImpl.mock.calls[0][1]).toMatchObject({ redirect: 'error', signal: expect.any(AbortSignal) });
 });
 
+test('feature-ID share links resolve the actual place even with unrelated query coordinates', async () => {
+    const fetchImpl = jest.fn().mockResolvedValue(new Response('[null,null,12.90000,77.60000]'));
+    expect(await resolvePin('https://maps.google.com?q=20,80&ftid=0xab:0xcd', { fetchImpl }))
+        .toMatchObject({ latitude: 12.9, longitude: 77.6 });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    await expect(resolvePin('https://maps.google.com?q=Test&ftid=invalid', { fetchImpl })).rejects.toHaveProperty('statusCode', 422);
+    await expect(resolvePin('https://www.google.com/maps/place/Test/data=!1s0xab:0xcd?ftid=0xaa:0xbb', { fetchImpl }))
+        .rejects.toHaveProperty('statusCode', 422);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+});
+
 test.each(['+45 32 12 34 56', '+1 202 555 0123', '+44 20 7946 0123'])('does not turn international %s into an Indian number', value => {
     expect(WarehouseService.prototype.normalizeContactNumber(value)).toBe(`+${value.replace(/\D/g, '')}`);
 });
@@ -102,4 +113,46 @@ test('keeps encoded dropped pins and valid DMS place links working', async () =>
         .toMatchObject({ latitude: -12.5, longitude: -77.25 });
     await expect(resolvePin('https://www.google.com/maps/place/12%C2%B090\'0%22N+77%C2%B015\'0%22E'))
         .rejects.toHaveProperty('statusCode', 422);
+});
+
+test('finds a place pin after an encoded Street View thumbnail without using the camera coordinates', async () => {
+    const fetchImpl = jest.fn();
+    const url = 'https://www.google.com/maps/place/Fixture/@12.8,77.5,42a,60y,90t/data='
+        + '!3m7!1e1!3m5!1spanorama!2e0!6shttps:%2F%2Fstreetviewpixels-pa.googleapis.com%2Fv1%2Fthumbnail%3Fpanoid%3Dfixture'
+        + '!7i16384!8i8192!4m6!3m5!1s0xab:0xcd!8m2!3d12.9!4d77.6!16s%2Fg%2Ffixture';
+    expect(await resolvePin(url, { fetchImpl })).toMatchObject({ latitude: 12.9, longitude: 77.6 });
+    expect(fetchImpl).not.toHaveBeenCalled();
+});
+
+test('does not treat escaped marker text in a thumbnail as a place pin', async () => {
+    const url = 'https://www.google.com/maps/place/Fixture/@12.8,77.5,42a,60y,90t/data='
+        + '!3m7!1e1!6shttps:%2F%2Fexample.test%2Fthumbnail%3Fquery%3D%213d12.9%214d77.6!7i16384';
+    const fetchImpl = jest.fn();
+    await expect(resolvePin(url, { fetchImpl })).rejects.toHaveProperty('statusCode', 422);
+    expect(fetchImpl).not.toHaveBeenCalled();
+});
+
+test.each(['path', 'query'])('accepts an encoded outer data envelope in %s without interpreting nested thumbnail escapes', async location => {
+    const data = '!3m7!1e1!6shttps:%2F%2Fexample.test%2Fthumbnail%3Fquery%3D%213d20%214d80!7i16384!8m2!3d12.9!4d77.6';
+    const encoded = encodeURIComponent(data).replaceAll('!', '%21');
+    const url = `https://www.google.com/maps/place/Fixture/${location === 'path' ? 'data=' + encoded : '?data=' + encoded}`;
+    expect(await resolvePin(url)).toMatchObject({ latitude: 12.9, longitude: 77.6 });
+    const withoutPin = encoded.replace('%218m2%213d12.9%214d77.6', '');
+    await expect(resolvePin(url.replace(encoded, withoutPin))).rejects.toHaveProperty('statusCode', 422);
+});
+
+test.each([401, 403, 429, 500, 503])('place lookup HTTP %s is retryable, not an invalid pin', async status => {
+    const fetchImpl = jest.fn().mockResolvedValue(new Response(null, { status, headers: { 'retry-after': '60' } }));
+    await expect(resolvePin('https://maps.google.com?q=Place&ftid=0xab:0xcd', { fetchImpl }))
+        .rejects.toHaveProperty('statusCode', 503);
+});
+
+test.each(['path', 'query'])('resolves component-encoded feature IDs in %s data without decoding thumbnail markers', async location => {
+    const data = '!1s0xab:0xcd!6shttps:%2F%2Fexample.test%2Fthumbnail%3Fq%3D%213d20%214d80';
+    // encodeURIComponent deliberately leaves ! unescaped but encodes the ID's colon.
+    const url = `https://www.google.com/maps/place/Fixture/${location === 'path' ? 'data=' : '?data='}${encodeURIComponent(data)}`;
+    const fetchImpl = jest.fn(async () => new Response('[null,null,12.90000,77.60000]'));
+    expect(await resolvePin(url, { fetchImpl })).toMatchObject({ latitude: 12.9, longitude: 77.6 });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(fetchImpl.mock.calls[0][0]).toContain('!1s0xab:0xcd!');
 });

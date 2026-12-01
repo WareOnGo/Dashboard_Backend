@@ -171,3 +171,40 @@ test.each([false, true])('concurrent guarded writes allow only one winner (neste
     const winner = results.findIndex(r => r.status === 'fulfilled');
     expect(await model.findById(row.id)).toMatchObject({ ...(!nestedOnly && { numberOfDocks: edits[winner].numberOfDocks }), WarehouseData: edits[winner].warehouseData });
 });
+
+const locationSnapshot = row => ({ ...pptFormSnapshot(row),
+    latitude: (row.WarehouseData || row).latitude ?? null, longitude: (row.WarehouseData || row).longitude ?? null });
+test.each([false, true])('stale unrelated form cannot undo geocoding; manual stale edits conflict (staged=%s)', async pending => {
+    const data = input(); data.warehouseData = { ...data.warehouseData, latitude: 12, longitude: 77 };
+    const row = pending ? await staged(data) : await model.create(data);
+    const read = pending ? stagedModel.findByStagedId.bind(stagedModel) : model.findById.bind(model);
+    const edit = patch => pending ? staging.editSubmission(row.id, patch) : service.updateWarehouse(row.id, patch);
+    const next = 'https://www.google.com/maps?q=13,78';
+    await edit({ expectedFormValues: locationSnapshot(row), googleLocation: next });
+    await edit({ expectedFormValues: locationSnapshot(row), address: 'Unrelated correction', googleLocation: row.googleLocation,
+        warehouseData: { latitude: 12, longitude: 77 } });
+    const saved = await read(row.id);
+    expect(saved.googleLocation).toBe(next);
+    expect(saved.WarehouseData || saved).toMatchObject({ latitude: 13, longitude: 78 });
+    await expect(edit({ expectedFormValues: locationSnapshot(row), warehouseData: { latitude: 14 } }))
+        .rejects.toMatchObject({ statusCode: 409 });
+    await edit({ expectedFormValues: locationSnapshot(saved), warehouseData: { latitude: 14 } });
+    expect((await read(row.id)).WarehouseData || await read(row.id)).toMatchObject({ latitude: 14, longitude: 78 });
+});
+
+test.each([false, true])('a Maps edit after reading a manual coordinate update loses the guarded write (staged=%s)', async pending => {
+    const data = input(); data.warehouseData = { ...data.warehouseData, latitude: 12, longitude: 77 };
+    const row = pending ? await staged(data) : await model.create(data);
+    const read = pending ? stagedModel.findByStagedId.bind(stagedModel) : model.findById.bind(model);
+    jest.spyOn(pending ? stagedModel : model, pending ? 'findByStagedId' : 'findById').mockImplementationOnce(async (...args) => {
+        const old = await read(...args);
+        if (pending) await db.stagedWarehouse.update({ where: { id: row.id }, data: { googleLocation: 'https://www.google.com/maps?q=15,80', latitude: 15, longitude: 80 } });
+        else await model.update(row.id, { googleLocation: 'https://www.google.com/maps?q=15,80', warehouseData: { latitude: 15, longitude: 80 } });
+        return old;
+    });
+    const patch = { expectedFormValues: locationSnapshot(row), warehouseData: { latitude: 14 } };
+    await expect(pending ? staging.editSubmission(row.id, patch) : service.updateWarehouse(row.id, patch))
+        .rejects.toMatchObject({ statusCode: 409 });
+    const saved = await read(row.id);
+    expect(saved.WarehouseData || saved).toMatchObject({ latitude: 15, longitude: 80 });
+});

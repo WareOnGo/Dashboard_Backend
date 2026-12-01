@@ -1,6 +1,7 @@
 // src/utils/googleMaps/extractor.js
 
 const { BROWSER_HEADERS } = require('./session');
+const { mapsFetch, unavailable, retryDelay } = require('./http');
 
 /**
  * @typedef {Object} Coordinates
@@ -17,7 +18,7 @@ const { BROWSER_HEADERS } = require('./session');
  * @param {string} ftid
  * @returns {Promise<{lat: number, lng: number}|null>}
  */
-async function resolveViaCid(ftid, { signal, fetchImpl = fetch } = {}) {
+async function resolveViaCid(ftid, { signal, fetchImpl = mapsFetch } = {}) {
   const pbUrl =
     `https://www.google.com/maps/preview/place?authuser=0&hl=en&gl=in` +
     `&pb=!1m17!1s${ftid}!3m12!1m3!1d10000!2d77.5!3d13.0!2m3!1f0!2f0!3f0!3m2!1i1024!2i768!4f13.1!4m2!3d13.0!4d77.5`;
@@ -32,7 +33,12 @@ async function resolveViaCid(ftid, { signal, fetchImpl = fetch } = {}) {
     },
   });
 
-  if (r.status !== 200) return null;
+  if (r.status !== 200) {
+    await r.body?.cancel();
+    if ([404, 410].includes(r.status)) return null;
+    throw unavailable('Google Maps could not check this place right now. Please retry.',
+      r.status === 429 || r.status >= 500 ? Math.ceil(retryDelay(r.headers.get('retry-after')) / 1000) : undefined);
+  }
 
   const text = await r.text();
   const match = text.match(/\[null,null,(-?\d+\.\d{4,}),(-?\d+\.\d{4,})\]/);
