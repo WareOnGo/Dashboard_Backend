@@ -3,6 +3,7 @@ const { addFooter, addTopRightLogo } = require('../v2/chromeV2');
 const { fetchWarehouseImage } = require('../../utils/image');
 const { logWarn } = require('../../utils/logger');
 const { propertyFields, asValue } = require('../propertyFields');
+const { FALLBACKS_V3 } = require('./fallbacksV3');
 
 /**
  * An option's specification table.
@@ -153,14 +154,14 @@ async function generateDetailedSlideV3(
     // why propertyFields still returns it: the slide title already identifies the
     // property, and the address is on the index slide against the same option.
     // V3 also omits insulation and the building stability certificate.
-    const rows = propertyFields(warehouse, flags, pptx.handoverReferenceDate).filter((row) => (
+    const rows = propertyFields(warehouse, flags, pptx.handoverReferenceDate, FALLBACKS_V3).filter((row) => (
         row.kind !== 'header'
         && row.label !== 'Insulation details'
         && row.label !== 'Building Stability Certificate'
     )).map(row => row.label === 'Toilets'
-        ? { ...row, value: asValue(warehouse.washroom_count) || 'Unconfirmed' } : row);
+        ? { ...row, value: asValue(warehouse.washroom_count) || FALLBACKS_V3.toilets } : row);
     // Bare legacy values are feet; preserve explicit units and show missing data.
-    const plinthHeight = String(asValue(warehouse.plinthHeightFt) ?? 'N/A');
+    const plinthHeight = String(asValue(warehouse.plinthHeightFt) ?? FALLBACKS_V3.plinth);
     rows.splice(rows.findIndex((row) => row.label === 'No. of docks') + 1, 0, {
         kind: 'field',
         label: 'Plinth Height',

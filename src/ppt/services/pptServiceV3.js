@@ -17,6 +17,7 @@ const { fetchDistanceComparison, generateDistanceSlideV3 } = require('../slides/
 const { fetchSiteMaps, generateProximitySlideV3 } = require('../slides/v3/proximitySlideV3');
 const { generateProsConsSlideV3 } = require('../slides/v3/prosConsSlideV3');
 const { generateCadSlidesV3 } = require('../slides/v3/cadSlideV3');
+const { FALLBACKS_V3 } = require('../slides/v3/fallbacksV3');
 
 // Where the overview map belongs: after the cover and the index, so the reader
 // sees the geography before the individual options.
@@ -80,8 +81,8 @@ const createPptBufferV3 = async (warehouses, selectedImages = {}, customDetails 
 
     // Same display flags as v2, with the same defaults, so a caller can switch
     // between the two decks without changing anything else:
-    //   commercials  -> rent shows "Available on Demand" (index slide included)
-    //   mapsLocation -> Google coordinates show "Available on Demand"
+    //   commercials  -> rent shows "Available on demand" (index slide included)
+    //   mapsLocation -> Google coordinates show "Available on demand"
     //   pocSlide     -> the closing WareOnGo POC slide is omitted
     const flags = {
         commercials: customDetails.commercials !== false,
@@ -106,7 +107,7 @@ const createPptBufferV3 = async (warehouses, selectedImages = {}, customDetails 
     const siteMapsPending = includeProximitySlide ? fetchSiteMaps(warehouses, flags) : null;
 
     await generateTitleSlideV2(pptx, warehouses, customDetails);
-    generateIndexSlideV2(pptx, warehouses, flags);
+    generateIndexSlideV2(pptx, warehouses, flags, FALLBACKS_V3);
 
     for (let i = 0; i < warehouses.length; i++) {
         const w = warehouses[i];

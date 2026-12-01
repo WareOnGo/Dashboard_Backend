@@ -85,7 +85,8 @@ it.each(['standard', 'v2', 'v3', 'godamwale', 'tci', 'detailed'])(
 describe.each(['v2', 'v3', 'godamwale', 'tci'])('%s offered area', type => {
     it.each([false, true])('uses JPEGs and dashboard areas despite legacy compressedPpt=%s', async compressedPpt => {
         // Both columns can be populated, but only totalSpaceSqft is maintained
-        // by the dashboard. Keep alternative areas separate and missing data N/A.
+        // by the dashboard. Keep alternative areas separate and use the deck's
+        // fallback for missing data.
         const warehouses = [[50000], [25000, 75000], []].map((totalSpaceSqft, index) => ({
             ...warehouse, id: index + 1, totalSpaceSqft, offeredSpaceSqft: '99999',
             photos: index === 0 ? warehouse.photos : '',
@@ -105,7 +106,7 @@ describe.each(['v2', 'v3', 'godamwale', 'tci'])('%s offered area', type => {
         expect(areaValues).toEqual(usesPropertyFields ? [
             'Offered area – 50000 sq. ft.',
             'Offered area – 25000, 75000 sq. ft.',
-            'N/A',
+            type === 'v3' ? 'To be confirmed' : 'N/A',
         ] : ['50000 sqft', '25000, 75000 sqft', 'N/A']);
         if (type !== 'tci') {
             expect(slides.find(text => text.includes('INDEX')))

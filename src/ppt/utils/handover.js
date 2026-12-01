@@ -14,8 +14,9 @@
  *
  * A site reads as immediately available when the recorded date has already
  * passed or falls inside the next two weeks. Missing or invalid timing in the
- * selected mode is "Unconfirmed", regardless of the availability field. Inactive
- * values retained from another mode cannot confirm the selected mode's timing.
+ * selected mode uses the deck's unknown label (default "Unconfirmed"), regardless
+ * of the availability field. Inactive values retained from another mode cannot
+ * confirm the selected mode's timing.
  *
  * Comparison is done on calendar days in UTC. Prisma returns `@db.Date`
  * columns as a Date pinned to UTC midnight, so reading UTC components keeps
@@ -62,21 +63,21 @@ const utcDayIndex = (date) => Math.floor(
 // "Handover" label, so it reads as the answer to "when" the same
 // way 'Immediate' does — with the reference point stated, which a bare duration
 // leaves to the reader.
-function formatLeadTime(value, unit) {
-    if (typeof unit !== 'string' || !Object.hasOwn(LEAD_UNIT_NOUNS, unit)) return UNKNOWN_HANDOVER;
+function formatLeadTime(value, unit, unknownLabel) {
+    if (typeof unit !== 'string' || !Object.hasOwn(LEAD_UNIT_NOUNS, unit)) return unknownLabel;
     const nouns = LEAD_UNIT_NOUNS[unit];
 
     const n = parseHandoverLeadValue(value);
-    if (n == null) return UNKNOWN_HANDOVER;
+    if (n == null) return unknownLabel;
     // Preserve explicitly recorded zero leads; new dashboard entries use 1–120.
     if (n === 0) return IMMEDIATE;
 
     return `${n} ${n === 1 ? nouns[0] : nouns[1]} ${POST_LOI}`;
 }
 
-function formatFixedHandover(handoverDate, now) {
+function formatFixedHandover(handoverDate, now, unknownLabel) {
     const date = parseHandoverDate(handoverDate);
-    if (!date) return UNKNOWN_HANDOVER;
+    if (!date) return unknownLabel;
 
     if (utcDayIndex(date) - utcDayIndex(now) <= IMMEDIATE_WINDOW_DAYS) return IMMEDIATE;
 
@@ -88,25 +89,26 @@ function formatFixedHandover(handoverDate, now) {
  *   for `handoverType`, `handoverDate`, `handoverLeadValue`, `handoverLeadUnit`.
  *   A bare Date/string is accepted as the pre-migration date-only form.
  * @param {Date} [now] - Reference "today", captured once per export by deck builders
+ * @param {string} [unknownLabel='Unconfirmed'] - Missing/invalid timing wording
  * @returns {string} 'Immediate', a lead time like '2 Months Post LOI', a formatted
- *   date like '15 Sep 2026', or 'Unconfirmed'
+ *   date like '15 Sep 2026', or unknownLabel
  */
-function formatHandover(warehouse, now = new Date()) {
+function formatHandover(warehouse, now = new Date(), unknownLabel = UNKNOWN_HANDOVER) {
     // Accept the old date-only call shape as well as warehouse rows.
-    if (warehouse == null) return UNKNOWN_HANDOVER;
+    if (warehouse == null) return unknownLabel;
     if (warehouse instanceof Date || typeof warehouse === 'string') {
-        return formatFixedHandover(warehouse, now);
+        return formatFixedHandover(warehouse, now, unknownLabel);
     }
 
     if (warehouse.handoverType === 'VARIABLE') {
-        return formatLeadTime(warehouse.handoverLeadValue, warehouse.handoverLeadUnit);
+        return formatLeadTime(warehouse.handoverLeadValue, warehouse.handoverLeadUnit, unknownLabel);
     }
 
     // Legacy rows without a mode used a fixed date. An unknown explicit mode
     // cannot safely select either side of a row that may retain both values.
-    if (warehouse.handoverType != null && warehouse.handoverType !== 'FIXED') return UNKNOWN_HANDOVER;
+    if (warehouse.handoverType != null && warehouse.handoverType !== 'FIXED') return unknownLabel;
 
-    return formatFixedHandover(warehouse.handoverDate, now);
+    return formatFixedHandover(warehouse.handoverDate, now, unknownLabel);
 }
 
 module.exports = { formatHandover };

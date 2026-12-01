@@ -39,9 +39,10 @@ const asValue = (v) => {
  * @param {boolean} [flags.commercials]  - false withholds the rent
  * @param {boolean} [flags.mapsLocation] - false withholds the coordinates
  * @param {Date} [now] - Reference date captured when the export starts
+ * @param {Object} [fallbacks] - Deck-specific missing-value wording
  * @returns {PropertyRow[]}
  */
-function propertyFields(warehouse, flags = {}, now = new Date()) {
+function propertyFields(warehouse, flags = {}, now = new Date(), fallbacks = {}) {
     const showCommercials = flags.commercials !== false;
     const showMapsLocation = flags.mapsLocation !== false;
 
@@ -56,20 +57,21 @@ function propertyFields(warehouse, flags = {}, now = new Date()) {
     const hasCoords = typeof lat === 'number' && typeof lng === 'number';
     const mapsUrl = warehouse.googleLocation
         || (hasCoords ? `https://www.google.com/maps/search/?api=1&query=${lat},${lng}` : null);
-    const coordsText = hasCoords ? `${lat}, ${lng}` : (warehouse.googleLocation ? 'See link' : 'Available on demand');
+    const coordsText = hasCoords ? `${lat}, ${lng}`
+        : (fallbacks.coordinates ?? (warehouse.googleLocation ? 'See link' : 'Available on demand'));
 
     // The dashboard's Offered Area and the index both use totalSpaceSqft.
     // offeredSpaceSqft is a legacy column and can contain stale values.
     const area = Array.isArray(warehouse.totalSpaceSqft) && warehouse.totalSpaceSqft.length
         ? `Offered area – ${warehouse.totalSpaceSqft.join(', ')} sq. ft.`
-        : 'N/A';
+        : (fallbacks.area ?? 'N/A');
 
     // Fire safety: concatenate measures with NOC status. "NA"/"N/A"/blank
     // measures are treated as null so we only show the NOC half when the
     // measures string is a placeholder.
     const fireMeasures = asValue(wd.fireSafetyMeasures);
     const fireNocLabel = wd.fireNocAvailable == null
-        ? 'NOC status not available'
+        ? (fallbacks.fireNoc ?? 'NOC status not available')
         : `NOC ${wd.fireNocAvailable ? 'Available' : 'Not available'}`;
     const fireSafetyValue = [fireMeasures, fireNocLabel].filter(Boolean).join(', ');
 
@@ -80,28 +82,28 @@ function propertyFields(warehouse, flags = {}, now = new Date()) {
         ? (/^\d+(?:\.\d+)?$/.test(String(powerKva)) ? `${powerKva} KVA` : String(powerKva))
         : 'Available';
 
-    // CLU display follows the v2 convention: blank/Other land types resolve to
-    // "Unverified CLU"; anything else shows as "<landType> CLU".
+    // Blank/Other land types use the deck's CLU fallback; anything else shows
+    // as "<landType> CLU".
     const landTypeStr = asValue(wd.landType);
     const isUnverifiedCLU = !landTypeStr || /^others?$/i.test(landTypeStr);
-    const cluValue = isUnverifiedCLU ? 'Unverified CLU'
+    const cluValue = isUnverifiedCLU ? (fallbacks.land ?? 'Unverified CLU')
         : /\bCLU$/i.test(landTypeStr) ? landTypeStr : `${landTypeStr} CLU`;
 
     // Some rows already carry the unit ("10 ft", "10ft", "10 FT.") — strip any
     // trailing ft/feet token before re-appending so we don't end up with "10 ft ft".
     const eaves = (() => {
         const v = asValue(warehouse.clearHeightFt);
-        if (!v) return 'N/A';
+        if (!v) return fallbacks.eaves ?? 'N/A';
         const text = String(v).trim();
         if (/\s*(ft|feet)\.?\s*$/i.test(text)) return `${text.replace(/\s*(ft|feet)\.?\s*$/i, '').trim()} ft`;
         return /^\d+(?:\.\d+)?$/.test(text) ? `${text} ft` : text;
     })();
 
     const rental = showCommercials
-        ? (asValue(warehouse.ratePerSqft) ? `${asValue(warehouse.ratePerSqft)} + GST` : 'On request')
-        : 'Available on Demand';
+        ? (asValue(warehouse.ratePerSqft) ? `${asValue(warehouse.ratePerSqft)} + GST` : (fallbacks.rental ?? 'On request'))
+        : (fallbacks.rental ?? 'Available on Demand');
 
-    const coords = showMapsLocation ? coordsText : 'Available on Demand';
+    const coords = showMapsLocation ? coordsText : (fallbacks.coordinates ?? 'Available on Demand');
 
     return [
         { kind: 'header', label: 'Project name', value: projectName },
@@ -112,21 +114,19 @@ function propertyFields(warehouse, flags = {}, now = new Date()) {
         { kind: 'field', label: 'Area details', value: area },
         { kind: 'field', label: 'Rental per sq. ft.', value: rental },
         { kind: 'field', label: 'Eaves Height', value: eaves },
-        { kind: 'field', label: 'Type Of Flooring', value: asValue(warehouse.flooringType) || 'Unverified' },
-        { kind: 'field', label: 'Floor Load Capacity', value: asValue(warehouse.floorStrengthPerSqm) || 'Unverified' },
-        { kind: 'field', label: 'No. of docks', value: asValue(warehouse.numberOfDocks) ? `${asValue(warehouse.numberOfDocks)} Nos` : 'N/A' },
-        // PM-requested fallbacks. The 'Running Canopy' / 'Turbo vent' defaults
-        // are temporary stand-ins until the backfill exercise populates these
-        // columns — drop them once data lands.
-        { kind: 'field', label: 'Canopy details', value: asValue(warehouse.canopyType) || 'Running Canopy' },
-        { kind: 'field', label: 'Ventilation details', value: asValue(warehouse.ventilationType) || 'Turbo vent' },
+        { kind: 'field', label: 'Type Of Flooring', value: asValue(warehouse.flooringType) || (fallbacks.flooring ?? 'Unverified') },
+        { kind: 'field', label: 'Floor Load Capacity', value: asValue(warehouse.floorStrengthPerSqm) || (fallbacks.floorLoad ?? 'Unverified') },
+        { kind: 'field', label: 'No. of docks', value: asValue(warehouse.numberOfDocks) ? `${asValue(warehouse.numberOfDocks)} Nos` : (fallbacks.docks ?? 'N/A') },
+        // TCI retains its temporary defaults; V3 supplies its own wording.
+        { kind: 'field', label: 'Canopy details', value: asValue(warehouse.canopyType) || (fallbacks.canopy ?? 'Running Canopy') },
+        { kind: 'field', label: 'Ventilation details', value: asValue(warehouse.ventilationType) || (fallbacks.ventilation ?? 'Turbo vent') },
         { kind: 'field', label: 'Insulation details', value: asValue(warehouse.insulationType) || 'Not available' },
         { kind: 'field', label: 'Electrical workload', value: electricalValue },
         { kind: 'field', label: 'Toilets', value: 'Available' },
         { kind: 'field', label: 'Building Stability Certificate', value: 'Available' },
         { kind: 'field', label: 'Fire safety details', value: fireSafetyValue || 'N/A' },
         // Use the same handover date/lead time and fallback as the index.
-        { kind: 'field', label: 'Handover timeline', value: formatHandover(warehouse, now) },
+        { kind: 'field', label: 'Handover timeline', value: formatHandover(warehouse, now, fallbacks.handover) },
     ];
 }
 

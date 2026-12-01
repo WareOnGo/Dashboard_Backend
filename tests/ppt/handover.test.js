@@ -256,13 +256,13 @@ describe('handover in alternate export paths', () => {
             .toEqual(['Unconfirmed', 'Unconfirmed', 'Unconfirmed']);
     });
 
-    test('Unconfirmed is specific to handover; missing rent retains its own wording', async () => {
+    test('V3 uses its own missing handover and rental wording', async () => {
         const slides = await exportedTables(await createPptBufferV3(
             [{ ...FIXED_WAREHOUSE, handoverDate: null, ratePerSqft: null }], {},
             { mapsLocation: false, pocSlide: false },
         ));
-        expect(slides.flat().find(row => row[0] === 'Handover timeline')[1]).toBe('Unconfirmed');
-        expect(slides.flat().find(row => row[0] === 'Rental per sq. ft.')[1]).toBe('On request');
+        expect(slides.flat().find(row => row[0] === 'Handover timeline')[1]).toBe('To be confirmed');
+        expect(slides.flat().find(row => row[0] === 'Rental per sq. ft.')[1]).toBe('Available on demand');
     });
 });
 
@@ -374,11 +374,11 @@ describe('handover text reaches every deck that renders it', () => {
             expect(collectText(pptx.slides[0])).toContain(FIXED_HANDOVER_LABEL);
         });
 
-        test('shows Unconfirmed when availability is Yes and no handover date is recorded', async () => {
+        test('uses the deck fallback when availability is Yes and no handover date is recorded', async () => {
             await render(pptx, { ...FIXED_WAREHOUSE, handoverDate: null });
 
             const text = collectText(pptx.slides[0]);
-            expect(text).toContain('Unconfirmed');
+            expect(text).toContain(_name === 'v3 detailed' ? 'To be confirmed' : 'Unconfirmed');
         });
     });
 });
@@ -450,7 +450,7 @@ describe.each([
         ]],
     ])('exports consistent handover for %s', async (_label, cases) => {
         const warehouses = cases.map(([warehouse], index) => ({ ...warehouse, id: index + 1 }));
-        const expected = cases.map(([, label]) => label);
+        const expected = cases.map(([, label]) => variant === 'v3' && label === 'Unconfirmed' ? 'To be confirmed' : label);
         const buffer = await createBuffer(warehouses, {}, { mapsLocation: false, pocSlide: false });
         const slides = await exportedTables(buffer);
         const handoverValues = slides.flat()

@@ -16,8 +16,8 @@ test('V3 displays captured answers including zero, No and None rather than defau
         'Fire safety details': 'None, NOC Not available', 'Handover timeline': '28 Feb 2027',
     });
 });
-test.each([null, '', 'N/A'])('missing legacy washrooms %p are unconfirmed in V3', async washroom_count => {
-    expect((await capture({ washroom_count })).Toilets).toBe('Unconfirmed');
+test.each([null, '', 'N/A'])('missing legacy washrooms %p need confirmation in V3', async washroom_count => {
+    expect((await capture({ washroom_count })).Toilets).toBe('To be confirmed');
 });
 test('V3 preserves an explicitly unconfirmed floor load without appending a unit', async () => {
     expect((await capture({ floorStrengthPerSqm: 'To be confirmed' }))['Floor Load Capacity']).toBe('To be confirmed');

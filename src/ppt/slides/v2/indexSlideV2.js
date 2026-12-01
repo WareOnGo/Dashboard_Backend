@@ -2,8 +2,9 @@ const { COLORS, FONT } = require('./themeV2');
 const { addFooter, addTopRightLogo } = require('./chromeV2');
 const { formatLocationText } = require('../../utils/textFormat');
 const { formatHandover } = require('../../utils/handover');
+const { asValue } = require('../propertyFields');
 
-function generateIndexSlideV2(pptx, warehouses, flags = {}) {
+function generateIndexSlideV2(pptx, warehouses, flags = {}, fallbacks = {}) {
     // Same contract as generateDetailedSlideV2: flags default to true (show real
     // data), and `commercials: false` redacts the rent to "Available on Demand".
     // The index slide lists every warehouse's rent, so it has to honour this too
@@ -30,18 +31,21 @@ function generateIndexSlideV2(pptx, warehouses, flags = {}) {
     const rows = warehouses.map((w, i) => {
         const location = formatLocationText(w.address) || formatLocationText([w.city, w.state].filter(Boolean).join(', ')) || 'N/A';
         const area = Array.isArray(w.totalSpaceSqft) ? w.totalSpaceSqft.join(', ') : (w.totalSpaceSqft || 'N/A');
+        // V3 opts into its fallback wording, including legacy blank/NA values.
+        const displayedArea = fallbacks.area ? (asValue(area) ?? fallbacks.area) : area;
+        const rate = fallbacks.rental ? asValue(w.ratePerSqft) : w.ratePerSqft;
         return [
             { text: String(i + 1), options: bodyCellBase },
             { text: String(w.id), options: bodyCellBase },
             { text: location, options: bodyCellBase },
             {
                 text: showCommercials
-                    ? (w.ratePerSqft != null ? `${w.ratePerSqft}/-` : 'On request')
-                    : 'Available on Demand',
+                    ? (rate != null ? `${rate}/-` : (fallbacks.rental ?? 'On request'))
+                    : (fallbacks.rental ?? 'Available on Demand'),
                 options: bodyCellBase,
             },
-            { text: String(area), options: bodyCellBase },
-            { text: formatHandover(w, pptx.handoverReferenceDate), options: bodyCellBase },
+            { text: String(displayedArea), options: bodyCellBase },
+            { text: formatHandover(w, pptx.handoverReferenceDate, fallbacks.handover), options: bodyCellBase },
         ];
     });
 
