@@ -1,4 +1,5 @@
 const { COLORS, FONT } = require('../v2/themeV2');
+const { formatWarehouseLocation } = require('../../utils/textFormat');
 
 /**
  * v3 shares v2's palette, typeface and chrome wholesale — it is the same
@@ -31,11 +32,23 @@ const FONT_SEMIBOLD = `${FONT} SemiBold`;
 const FONT_EXTRABOLD = `${FONT} ExtraBold`;
 
 /** Slide title, matching v2's detail-slide treatment. */
-function addSlideTitle(slide, text) {
+function addSlideTitle(slide, text, options = {}) {
     slide.addText(text, {
         x: LAYOUT.MARGIN - 0.1, y: 0.16, w: 6.0, h: 0.42,
         fontFace: FONT_EXTRABOLD, fontSize: 13, bold: true, color: COLORS.navy,
+        ...options,
     });
 }
 
-module.exports = { LAYOUT, COLORS, FONT, FONT_SEMIBOLD, FONT_EXTRABOLD, addSlideTitle };
+/** Keep the index location in every property heading, before any slide label. */
+function addPropertySlideTitle(slide, warehouse, optionNumber, label = '') {
+    const title = `Option ${optionNumber} - ID ${warehouse.id} - ${formatWarehouseLocation(warehouse)}`;
+    addSlideTitle(slide, label ? `${title} — ${label}` : title, {
+        // Use the space before the logo and fit long addresses above the content.
+        w: 9.0, h: 0.46, margin: [0, 0.1, 0, 0.1], fit: 'shrink',
+    });
+}
+
+module.exports = {
+    LAYOUT, COLORS, FONT, FONT_SEMIBOLD, FONT_EXTRABOLD, addSlideTitle, addPropertySlideTitle,
+};

@@ -1,5 +1,5 @@
 const axios = require('axios');
-const { LAYOUT, COLORS, FONT, FONT_SEMIBOLD, addSlideTitle } = require('./layoutV3');
+const { LAYOUT, COLORS, FONT, FONT_SEMIBOLD, addPropertySlideTitle } = require('./layoutV3');
 const { addFooter, addTopRightLogo } = require('../v2/chromeV2');
 const { logInfo, logWarn } = require('../../utils/logger');
 const {
@@ -239,7 +239,7 @@ function generateProximitySlideV3(pptx, warehouse, optionNumber, mapImage) {
 
     const slide = pptx.addSlide();
     slide.background = { color: COLORS.bg };
-    addSlideTitle(slide, `Option ${optionNumber} - Connectivity`);
+    addPropertySlideTitle(slide, warehouse, optionNumber, 'Connectivity');
 
     // --- left: the site on a street map ---
     if (mapImage) {

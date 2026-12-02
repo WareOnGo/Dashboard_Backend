@@ -1,4 +1,4 @@
-const { LAYOUT, COLORS, FONT, FONT_SEMIBOLD, addSlideTitle } = require('./layoutV3');
+const { LAYOUT, COLORS, FONT, FONT_SEMIBOLD, addPropertySlideTitle } = require('./layoutV3');
 const { addFooter, addTopRightLogo } = require('../v2/chromeV2');
 const { fetchWarehouseImage } = require('../../utils/image');
 const { logWarn } = require('../../utils/logger');
@@ -125,7 +125,7 @@ async function generateDetailedSlideV3(
 ) {
     const slide = pptx.addSlide();
     slide.background = { color: COLORS.bg };
-    addSlideTitle(slide, `Option ${optionIndex} - ID ${warehouse.id}`);
+    addPropertySlideTitle(slide, warehouse, optionIndex);
 
     // A STRIP ONLY WHEN WE KNOW THE IMAGE IS A PHOTOGRAPH.
     //
@@ -152,7 +152,7 @@ async function generateDetailedSlideV3(
 
     // The project-name band is dropped here but kept in the TCI deck, which is
     // why propertyFields still returns it: the slide title already identifies the
-    // property, and the address is on the index slide against the same option.
+    // property and location, matching the index slide against the same option.
     // V3 also omits insulation and the building stability certificate.
     const rows = propertyFields(warehouse, flags, pptx.handoverReferenceDate, FALLBACKS_V3).filter((row) => (
         row.kind !== 'header'

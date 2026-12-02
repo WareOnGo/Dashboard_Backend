@@ -15,4 +15,11 @@ function formatLocationText(text) {
         .replace(/\b\w/g, (c) => c.toUpperCase());
 }
 
-module.exports = { formatLocationText };
+/** Shared location label for the index and property slide titles. */
+function formatWarehouseLocation(warehouse) {
+    return formatLocationText(warehouse.address)
+        || formatLocationText([warehouse.city, warehouse.state].filter(Boolean).join(', '))
+        || 'N/A';
+}
+
+module.exports = { formatLocationText, formatWarehouseLocation };

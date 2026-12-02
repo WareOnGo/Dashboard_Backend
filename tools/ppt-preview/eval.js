@@ -372,7 +372,9 @@ function skip(name, reason) {
   console.log('v3 composition');
 
   const v3 = await inspect((await session.build('v3', { ids: [1000] })).buffer);
-  const v3Details = v3.slides.find((sl) => /Option 1 - ID 1000$|Option 1 - ID 1000 •/.test(sl.joined))
+  const v3Location = 'Plot 1, Bhiwandi Industrial Estate';
+  const v3PropertyTitle = `Option 1 - ID 1000 - ${v3Location}`;
+  const v3Details = v3.slides.find((sl) => sl.text[0] === v3PropertyTitle)
     || v3.slides[2];
 
   // V3 shares the TCI field source but has its own specification rows.
@@ -395,9 +397,11 @@ function skip(name, reason) {
   );
 
   check(
-    'photographs are on their own slide',
-    /Option 1 - ID 1000 — Photos/.test(v3.slides[3]?.joined || ''),
-    `slide 4 reads "${(v3.slides[3]?.joined || '').slice(0, 50)}"`,
+    'photographs are on their own slide with the index location in both titles',
+    v3Details.text[0] === v3PropertyTitle
+      && v3.slides[3]?.text[0] === `${v3PropertyTitle} — Photos`
+      && v3.slides[1]?.text.includes(v3Location),
+    `details title: "${v3Details.text[0]}"; photos title: "${v3.slides[3]?.text[0]}"`,
   );
 
   // Branding comes from v2's own modules, so the cover, index and closing slide

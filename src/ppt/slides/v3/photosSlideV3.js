@@ -1,4 +1,4 @@
-const { LAYOUT, COLORS, addSlideTitle } = require('./layoutV3');
+const { LAYOUT, COLORS, addPropertySlideTitle } = require('./layoutV3');
 const { addFooter, addTopRightLogo } = require('../v2/chromeV2');
 const { fetchWarehouseImage } = require('../../utils/image');
 
@@ -140,9 +140,9 @@ async function generatePhotosSlideV3(pptx, warehouse, selectedPhotoUrls, optionI
 
         const slide = pptx.addSlide();
         slide.background = { color: COLORS.bg };
-        addSlideTitle(slide, sizes.length > 1
-            ? `Option ${optionIndex} - ID ${warehouse.id} — Photos (${slideIndex + 1} of ${sizes.length})`
-            : `Option ${optionIndex} - ID ${warehouse.id} — Photos`);
+        addPropertySlideTitle(slide, warehouse, optionIndex, sizes.length > 1
+            ? `Photos (${slideIndex + 1} of ${sizes.length})`
+            : 'Photos');
 
         const boxes = photoLayouts[batch.length]();
         // eslint-disable-next-line no-await-in-loop

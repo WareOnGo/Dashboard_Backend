@@ -1,4 +1,4 @@
-const { LAYOUT, COLORS, FONT, addSlideTitle } = require('./layoutV3');
+const { LAYOUT, COLORS, FONT, addPropertySlideTitle } = require('./layoutV3');
 const { addFooter, addTopRightLogo } = require('../v2/chromeV2');
 const { fetchWarehouseImage } = require('../../utils/image');
 const { logWarn } = require('../../utils/logger');
@@ -101,9 +101,9 @@ async function generateCadSlidesV3(pptx, warehouse, cadUrls, optionIndex) {
 
         const slide = pptx.addSlide();
         slide.background = { color: COLORS.bg };
-        addSlideTitle(slide, urls.length > 1
-            ? `Option ${optionIndex} - ID ${warehouse.id} — Layout (${added + 1} of ${urls.length})`
-            : `Option ${optionIndex} - ID ${warehouse.id} — Layout`);
+        addPropertySlideTitle(slide, warehouse, optionIndex, urls.length > 1
+            ? `Layout (${added + 1} of ${urls.length})`
+            : 'Layout');
 
         const dims = fetched.dims;
         if (dims && dims.w > 0 && dims.h > 0) {
