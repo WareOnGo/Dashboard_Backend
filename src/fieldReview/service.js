@@ -1145,6 +1145,7 @@ class FieldReviewService {
     limit = 12,
     assigneeId,
     reviewerEmail,
+    sort = 'newest',
     ...filters
   } = {}) {
     return this.db.$transaction(async tx => {
@@ -1227,9 +1228,9 @@ class FieldReviewService {
       const reviews = await tx.warehouseFieldReview.findMany({
         where: whereFor(view),
         distinct: ['warehouseId'],
-        orderBy: {
-          createdAt: 'desc'
-        },
+        orderBy: sort === 'most_flags' || sort === 'least_flags'
+          ? [{ flags: { _count: sort === 'most_flags' ? 'desc' : 'asc' } }, { id: 'asc' }]
+          : [{ createdAt: sort === 'oldest' ? 'asc' : 'desc' }, { id: 'asc' }],
         skip: (page - 1) * limit,
         take: limit,
         include: {

@@ -136,30 +136,21 @@ test('batch retries and concurrent callers enqueue exactly once', async () => {
   });
 });
 
-test('a new request containing an already queued WHID rejects the whole batch without writing', async () => {
+test('a mixed request skips queued warehouses and preserves their original events', async () => {
   const first = await service.create(batch([1]), actor);
   const body = batch([2, 1]);
   const events = await repository.events(first.id, 1);
-  const drainCalls = idleWorker.drain.mock.calls.length;
-  await expect(service.create(body, actor)).rejects.toMatchObject({
-    status: 409,
-    code: 'QA_WAREHOUSE_IN_PIPELINE',
-    message: expect.stringContaining('WH1 is already')
-  });
-  expect(await repository.run(body.request_id)).toBeUndefined();
-  expect(await repository.items(body.request_id)).toEqual([]);
+  expect(await service.create(body, actor)).toMatchObject({ queued: 1, skipped: 1, summary: { sent: [2], already_in_review: [1] } });
+  expect((await repository.items(body.request_id)).map(item => item.warehouseId)).toEqual([2]);
   expect(await repository.events(first.id, 1)).toEqual(events);
-  expect(idleWorker.drain).toHaveBeenCalledTimes(drainCalls);
 });
 
-test('different request IDs with overlapping WHIDs admit only one concurrent batch', async () => {
+test('overlapping concurrent requests queue each warehouse once and report the other IDs as skipped', async () => {
   const requests = [batch([2, 1]), batch([1, 2])];
-  const results = await Promise.allSettled(requests.map((body) => service.create(body, actor)));
-  expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
-  expect(results.find((result) => result.status === 'rejected').reason).toMatchObject({
-    code: 'QA_WAREHOUSE_IN_PIPELINE'
-  });
-  expect(await db.$queryRaw`SELECT count(*)::int AS count FROM "WarehouseQaRun"`).toEqual([{ count: 1 }]);
+  const results = await Promise.all(requests.map(body => service.create(body, actor)));
+  expect(results.map(result => result.queued).sort()).toEqual([0, 2]);
+  expect(results.map(result => result.skipped).sort()).toEqual([0, 2]);
+  expect(await db.$queryRaw`SELECT count(*)::int AS count FROM "WarehouseQaRun"`).toEqual([{ count: 2 }]);
   expect(await db.$queryRaw`SELECT count(*)::int AS count FROM "WarehouseQaItem"`).toEqual([{ count: 2 }]);
   expect(await db.$queryRaw`SELECT count(*)::int AS count FROM "WarehouseQaEvent"`).toEqual([{ count: 2 }]);
 });
@@ -183,9 +174,7 @@ test.each(['BACKFILL', 'NEW_SUBMISSION', 'RECHECK'])(
       actor
     );
     const saved = await repository.item(first.id, 1);
-    await expect(service.create({ ...batch(), mode }, actor)).rejects.toMatchObject({
-      code: 'QA_WAREHOUSE_IN_PIPELINE'
-    });
+    await expect(service.create({ ...batch(), mode }, actor)).resolves.toMatchObject({ queued: 0, skipped: 1, summary: { already_in_review: [1] } });
     expect(await repository.item(first.id, 1)).toEqual(saved);
     expect((await service.list('inbox')).warehouses).toHaveLength(1);
   }
@@ -205,7 +194,7 @@ test.each(['RUNNING', 'FAILED', 'ASSIGNED_LOCAL'])(
         error: state === 'FAILED' ? 'QA_OPENAI_HTTP_401' : null
       });
     }
-    await expect(service.create(batch(), actor)).rejects.toMatchObject({ code: 'QA_WAREHOUSE_IN_PIPELINE' });
+    await expect(service.create(batch(), actor)).resolves.toMatchObject({ queued: 0, skipped: 1 });
     await expect(service.create(body, actor)).resolves.toMatchObject({ id: first.id, replayed: true });
     expect(await db.$queryRaw`SELECT count(*)::int AS count FROM "WarehouseQaItem"`).toEqual([{ count: 1 }]);
   }
@@ -226,7 +215,7 @@ test('a changed execution contract can be evaluated again, but cannot admit two 
   const first = await seedCompleted();
   await db.$executeRaw`UPDATE "WarehouseQaRun" SET metadata=jsonb_set(metadata,'{execution_hash}','"previous-engine"'::jsonb) WHERE id=${first.id}`;
   await expect(service.create(batch(), actor)).resolves.toMatchObject({ queued: 1 });
-  await expect(service.create(batch(), actor)).rejects.toMatchObject({ code: 'QA_WAREHOUSE_IN_PIPELINE' });
+  await expect(service.create(batch(), actor)).resolves.toMatchObject({ queued: 0, skipped: 1 });
 });
 
 test('manual requests resume persisted batches without a background timer or a cron token', async () => {

@@ -59,6 +59,8 @@ const review = z
     return new Set(keys).size === keys.length;
   }, 'Review fields must be unique.');
 const mutations = {
+  approve: base.extend({ note: note.min(1) }).strict(),
+  dismiss: base.extend({ note: note.min(1), reason: z.enum(reasons) }).strict(),
   retry: base.strict(),
   decision: base
     .extend({

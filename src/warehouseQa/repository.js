@@ -3,7 +3,8 @@ const { Prisma } = require('@prisma/client');
 const { fail } = require('./common');
 const { scope, allowedTypes, trimCharacters } = require('./eligibility');
 const json = JSON.stringify;
-const REVIEW_ACTIONS = ['DECISION', 'ADMIN_FLAGS', 'REMOVE_ADMIN_FLAG', 'REVIEW_CLEAN', 'CONFIRM'];
+const { stageSql, senderSql } = require('./queueFilters');
+const REVIEW_ACTIONS = ['DECISION', 'ADMIN_FLAGS', 'REMOVE_ADMIN_FLAG', 'REVIEW_CLEAN', 'CONFIRM', 'APPROVE', 'DISMISS'];
 function eligibleSnapshot(snapshot = Prisma.sql`snapshot`) {
   const text = (field) =>
     Prisma.sql`coalesce(lower(btrim(${snapshot}->'fields'->>${field}, ${trimCharacters})), '')`;
@@ -38,6 +39,12 @@ class QaRepository {
   }
   async items(runId) {
     return this.db.$queryRaw`SELECT * FROM "WarehouseQaItem" WHERE "runId"=${runId} ORDER BY "warehouseId"`;
+  }
+  async previouslySubmittedIds(ids) {
+    if (!ids.length) return [];
+    const rows = await this.db.$queryRaw(Prisma.sql`SELECT DISTINCT "warehouseId" FROM "WarehouseQaItem"
+      WHERE "warehouseId" IN (${Prisma.join(ids)}) AND status<>'SKIPPED'`);
+    return rows.map(row => row.warehouseId);
   }
   async activeItems(warehouseIds, executionHash, { nativeHandoff = false } = {}) {
     if (!warehouseIds.length) return [];
@@ -74,14 +81,18 @@ class QaRepository {
     return this.db.$queryRaw`SELECT * FROM "WarehouseQaItem" WHERE result IS NOT NULL
       AND ${eligibleSnapshot()} AND result->>'stage'='AI_REVIEW' ORDER BY "createdAt" DESC,"warehouseId" LIMIT 1000`;
   }
-  reviewWhere({ runId = 'inbox', stage = 'AI_REVIEW', search = '', scopeOnly = true, reviewerEmail, existingWarehousesOnly = false } = {}) {
+  reviewWhere({ runId = 'inbox', stage = 'AI_REVIEW', search = '', scopeOnly = true, reviewerEmail, sentBy, warehouseIds, existingWarehousesOnly = false } = {}) {
     const conditions = [Prisma.sql`result IS NOT NULL`];
     if (existingWarehousesOnly) conditions.push(Prisma.sql`EXISTS (
       SELECT 1 FROM "Warehouse" w WHERE w.id = "WarehouseQaItem"."warehouseId"
     )`);
     if (scopeOnly) conditions.push(eligibleSnapshot());
     if (runId !== 'inbox') conditions.push(Prisma.sql`"runId"=${runId}`);
-    if (stage !== 'all') conditions.push(Prisma.sql`result->>'stage'=${stage}`);
+    if (stage !== 'all') conditions.push(stage === 'ASSIGNED_LOCAL'
+      ? Prisma.sql`result->>'stage'=${stage}` : Prisma.sql`${stageSql()}=${stage}`);
+    if (warehouseIds) conditions.push(warehouseIds.length ? Prisma.sql`"warehouseId" IN (${Prisma.join(warehouseIds)})` : Prisma.sql`FALSE`);
+    if (sentBy) conditions.push(Prisma.sql`EXISTS (SELECT 1 FROM "WarehouseQaRun" r
+      WHERE r.id="WarehouseQaItem"."runId" AND (${senderSql(sentBy, Prisma.sql`r.actor`)}))`);
     if (reviewerEmail) {
       const confirmedStage = ['ASSIGNED_LOCAL', 'ASSIGNED', 'DISMISSED', 'STALE'].includes(stage);
       conditions.push(Prisma.sql`EXISTS (
@@ -119,8 +130,14 @@ class QaRepository {
   async reviewPage(options = {}) {
     const { page = 1, limit = 20 } = options;
     const where = this.reviewWhere(options);
-    return this.db.$queryRaw(Prisma.sql`SELECT * FROM "WarehouseQaItem" WHERE ${where}
-      ORDER BY "createdAt" DESC,"runId","warehouseId" LIMIT ${limit} OFFSET ${(page - 1) * limit}`);
+    const order = {
+      oldest: Prisma.sql`"createdAt" ASC`, newest: Prisma.sql`"createdAt" DESC`,
+      most_flags: Prisma.sql`jsonb_array_length(result->'candidates') DESC`,
+      least_flags: Prisma.sql`jsonb_array_length(result->'candidates') ASC`
+    }[options.sort || 'newest'] || Prisma.sql`"createdAt" DESC`;
+    return this.db.$queryRaw(Prisma.sql`SELECT *, (SELECT actor FROM "WarehouseQaRun" r WHERE r.id="runId") AS sent_by
+      FROM "WarehouseQaItem" WHERE ${where}
+      ORDER BY ${order},"runId","warehouseId" LIMIT ${limit} OFFSET ${(page - 1) * limit}`);
   }
   async reviewStats(options = {}) {
     const where = this.reviewWhere(options);
@@ -265,6 +282,9 @@ class QaRepository {
   async putCache(key, data) {
     await this.db
       .$executeRaw`INSERT INTO "WarehouseQaCache" (key,data) VALUES (${key},${json(data)}::jsonb) ON CONFLICT (key) DO NOTHING`;
+  }
+  async setCache(key, data) {
+    await this.db.$executeRaw`UPDATE "WarehouseQaCache" SET data=${json(data)}::jsonb WHERE key=${key}`;
   }
   async cursor(id) {
     const [r] = await this.db.$queryRaw`SELECT data FROM "WarehouseQaCursor" WHERE id=${id}`;

@@ -180,3 +180,35 @@ test('cron monitoring and bounded draining need the service token and never gran
   await auth(request(app).get(root + '/health')).expect(200);
   expect(service.drain).toHaveBeenCalledTimes(1);
 });
+
+const { QaOperations } = require('../../src/warehouseQa/operations');
+test.each([
+  ['/bulk/preview', {}], ['/bulk/send', { request_id: randomUUID(), preview_id: randomUUID(), confirmed_count: 1 }],
+  ['/bulk/resolve', { request_id: randomUUID(), action: 'approve', note: 'Checked.', items: [{ run_id: 'run', warehouse_id: 1, expected_version: 0 }] }],
+  ['/warehouses/1/reviewed', { expected_revision: 'a'.repeat(32) }],
+  ['/import-ids', { filename: 'ids.csv', content: Buffer.from('WH ID\n1').toString('base64') }]
+])('new action %s rejects unauthenticated and non-admin callers', async (path, body) => {
+  await request(app).post(root + path).send(body).expect(401);
+  prisma.verifiedNumber.findFirst.mockResolvedValue(active({ adminAccess: false, reviewerAccess: true }));
+  await auth(request(app).post(root + path)).send(body).expect(403);
+});
+test('preview accepts dashboard numeric filters but rejects forged identity and unsafe date ranges', async () => {
+  const preview = jest.spyOn(QaOperations.prototype, 'preview').mockResolvedValue({ count: 1 });
+  try {
+    await auth(request(app).post(root + '/bulk/preview')).send({ enteredBy: 'prem@example.com', minArea: 10000, maxRate: 30 }).expect(200);
+    expect(preview).toHaveBeenCalledWith(expect.objectContaining({ minArea: 10000, maxRate: 30 }), expect.objectContaining({ isAdmin: true }));
+    await auth(request(app).post(root + '/bulk/preview')).send({ actor: 'forged' }).expect(400);
+    await auth(request(app).post(root + '/bulk/preview')).send({ enteredFrom: '2026-02-30' }).expect(400);
+    expect(preview).toHaveBeenCalledTimes(1);
+  } finally { preview.mockRestore(); }
+});
+test('bulk dismissal requires a reason, expected versions, a bounded unique selection and a note', async () => {
+  const resolve = jest.spyOn(QaOperations.prototype, 'resolve').mockResolvedValue({ succeeded: [1], failed: [] });
+  const body = { request_id: randomUUID(), action: 'dismiss', reason: 'INCORRECT', note: 'Checked.', items: [{ run_id: 'run', warehouse_id: 1, expected_version: 0 }] };
+  try {
+    await auth(request(app).post(root + '/bulk/resolve')).send(body).expect(200);
+    for (const patch of [{ reason: undefined }, { note: ' ' }, { items: [...body.items, ...body.items] }, { items: [{ run_id: 'run', warehouse_id: 1 }] }])
+      await auth(request(app).post(root + '/bulk/resolve')).send({ ...body, ...patch }).expect(400);
+    expect(resolve).toHaveBeenCalledTimes(1);
+  } finally { resolve.mockRestore(); }
+});

@@ -5,18 +5,21 @@ const { authMiddleware } = require('../middleware/authMiddleware');
 const { CAPS } = require('../utils/access');
 const { QaError } = require('../warehouseQa/common');
 const contracts = require('../warehouseQa/contracts');
+const { QaOperations } = require('../warehouseQa/operations');
 const { ReviewError } = require('../fieldReview/service');
 
 const runId = z.string().regex(/^[A-Za-z0-9_-]{1,100}$/);
 const warehouseId = z.coerce.number().int().positive().max(2147483647);
-const listQuery = z
-  .object({
+const warehouseFilters = require('../validators/warehouseValidator').warehouseQuerySchema.omit({ page: true, limit: true, all: true, ids: true, sortBy: true, sortOrder: true });
+const bulkFilters = warehouseFilters.extend(Object.fromEntries(['minArea', 'maxArea', 'minRate', 'maxRate'].map(key => [key, z.preprocess(value => typeof value === 'number' ? String(value) : value, warehouseFilters.shape[key])])));
+const listQuery = warehouseFilters.extend({
     page: z.coerce.number().int().min(1).max(100000).default(1),
     limit: z.coerce.number().int().min(1).max(100).default(20),
     stage: z
-      .enum(['AI_REVIEW', 'ASSIGNED_LOCAL', 'ASSIGNED', 'STALE', 'DISMISSED', 'SUPERSEDED', 'all'])
+      .enum(['AI_REVIEW', 'APPROVED', 'ASSIGNED_LOCAL', 'ASSIGNED', 'STALE', 'DISMISSED', 'SUPERSEDED', 'all'])
       .default('AI_REVIEW'),
-    search: z.string().trim().max(100).default(''),
+    search: require('../validators/warehouseValidator').searchSchema.default(''),
+    sort: z.enum(['oldest', 'newest', 'most_flags', 'least_flags']).optional(),
     reviewerEmail: z.string().trim().email().max(254).optional()
   })
   .strict();
@@ -101,7 +104,29 @@ function createRouter({
     cronAuth(cronSecret),
     route((service) => service.health())
   );
+  router.get('/warehouse-summaries', auth.authenticateJWT, auth.requireAccess(CAPS.WAREHOUSE_VIEW_OWN, { fresh: true }), route((service, req) => {
+    const ids = z.string().regex(/^\d+(,\d+)*$/).parse(req.query.ids).split(',').map(Number);
+    z.array(contracts.warehouseId).min(1).max(100).parse(ids);
+    return new QaOperations(service).summaries(ids, req.user);
+  }));
   router.use(auth.authenticateJWT, auth.requireAccess(CAPS.ADMIN, { fresh: true }));
+  router.get('/options', route(service => new QaOperations(service).options()));
+  router.get('/stage-counts', route((service, req) => new QaOperations(service).counts(warehouseFilters.strict().parse(req.query))));
+  router.post('/bulk/preview', route((service, req) => new QaOperations(service).preview(bulkFilters.strict().parse(req.body), req.user)));
+  router.post('/bulk/send', route((service, req) => new QaOperations(service).send(z.object({
+    request_id: z.uuid(), preview_id: z.uuid(), confirmed_count: z.number().int().min(0).max(10000)
+  }).strict().parse(req.body), req.user), 202));
+  router.post('/import-ids', route((_service, req) => require('../warehouseQa/importIds').importIds(z.object({
+    filename: z.string().max(255), content: z.string().max(2800000).regex(/^[A-Za-z0-9+/]*={0,2}$/)
+  }).strict().parse(req.body)).then(warehouse_ids => ({ warehouse_ids, count: warehouse_ids.length }))));
+  router.post('/warehouses/:whid/reviewed', route((service, req) => new QaOperations(service).stamp(warehouseId.parse(req.params.whid),
+    z.object({ expected_revision: z.string().regex(/^[a-f0-9]{32}$/) }).strict().parse(req.body), req.user)));
+  router.post('/bulk/resolve', route((service, req) => new QaOperations(service).resolve(z.object({
+    request_id: z.uuid(), action: z.enum(['approve', 'dismiss']), note: z.string().trim().min(1).max(500),
+    reason: z.enum(contracts.reasons).optional(),
+    items: z.array(z.object({ run_id: runId, warehouse_id: contracts.warehouseId, expected_version: z.number().int().nonnegative() }).strict()).min(1).max(100)
+      .refine(items => new Set(items.map(i => i.run_id + ':' + i.warehouse_id)).size === items.length, 'Choose each review once.')
+  }).strict().refine(body => body.action !== 'dismiss' || body.reason, 'A dismissal reason is required.').parse(req.body), req.user)));
   router.get(
     '/health',
     route((service) => service.health())
@@ -112,7 +137,7 @@ function createRouter({
   );
   router.get(
     '/summary',
-    route((service, req) => service.summary(listQuery.pick({ reviewerEmail: true }).parse(req.query)))
+    route((service, req) => service.summary(warehouseFilters.extend({ reviewerEmail: listQuery.shape.reviewerEmail }).strict().parse(req.query)))
   );
   router.get(
     '/runs',

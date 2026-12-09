@@ -241,6 +241,7 @@ class WarehouseValidator extends BaseValidator {
      * Schema for warehouse query parameters
      */
     static warehouseQuerySchema = z.object({
+        ...require('../warehouseQa/queueFilters').queryFields,
         page: z.string().regex(/^\d+$/).transform(Number).optional(),
         limit: z.string().regex(/^\d+$/).transform(Number).optional(),
         // Escape hatch: 'true' returns ALL matching rows (no paging) for full-data

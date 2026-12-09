@@ -198,7 +198,8 @@ class WarehouseService extends BaseService {
             where.id = { in: ids || [] };
         }
 
-        return where;
+        const extras = await require('../warehouseQa/queueFilters').extraWhere(this.warehouseModel.prisma, filters);
+        return Object.keys(extras).length ? { AND: [where, extras] } : where;
     }
 
     /**

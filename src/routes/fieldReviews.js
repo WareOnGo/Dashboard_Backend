@@ -25,6 +25,7 @@ const query = WarehouseValidator.warehouseQuerySchema.omit({
   page: number.default(1),
   limit: number.max(100).default(12),
   assigneeId: number.optional(),
+  sort: z.enum(['oldest', 'newest', 'most_flags', 'least_flags']).optional(),
   reviewerEmail: z.string().trim().email().max(254).optional()
 });
 function createRouter(service, auth = authMiddleware) {
@@ -84,7 +85,7 @@ function createRouter(service, auth = authMiddleware) {
     if (ids.length > 100 || ids.some(n => !Number.isSafeInteger(n) || n <= 0 || n > 2147483647)) throw new ReviewError(400, 'INVALID_IDS', 'Supply at most 100 valid warehouse IDs.');
     return service.summaries(ids, r.user);
   }));
-  router.get('/', route(r => service.list(r.user, query.parse(r.query))));
+  router.get('/', require('../middleware/reviewFilterAccess').reviewFilterAccess, route(r => service.list(r.user, query.parse(r.query))));
   router.post('/', auth.requireAccess(CAPS.REVIEW), route(r => service.create(schemas.create.parse(r.body), r.user)));
   router.get('/:id/events', route(r => service.events(id.parse(r.params.id), r.user, r.query.cursor ? id.parse(r.query.cursor) : null)));
   router.get('/:id', route(r => service.detail(id.parse(r.params.id), r.user)));

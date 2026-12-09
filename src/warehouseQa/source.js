@@ -6,7 +6,7 @@ const compoundFields = {
   availabilityReview: ['availability', 'availabilityLastReviewedOn'],
   handover: ['handoverType', 'handoverDate', 'handoverLeadValue', 'handoverLeadUnit']
 };
-const select = { id: true, createdAt: true, status_updated_at: true, WarehouseData: { select: {} } };
+const select = { id: true, createdAt: true, uploadedBy: true, status_updated_at: true, WarehouseData: { select: {} } };
 for (const key of Object.keys(registry)) {
   if (key.startsWith('warehouseData.')) select.WarehouseData.select[key.split('.')[1]] = true;
   else for (const column of compoundFields[key] || [key]) select[column] = true;
@@ -27,6 +27,7 @@ function snapshot(warehouse, versions, mode, capturedAt) {
   return {
     warehouse_id: warehouse.id,
     city: warehouse.city,
+    entered_by: warehouse.uploadedBy || null,
     state: warehouse.state,
     warehouse_type: warehouse.warehouseType,
     fields: plainFields,
@@ -58,22 +59,22 @@ class QaSource {
     );
   }
 
-  async load(ids, mode) {
+  async load(ids, mode, { allowMissing = false } = {}) {
     if (this.mode === 'pilot') {
       const keys = ids.map((id) => 'pilot:warehouse:' + id);
       const saved = await this.repository.caches(keys);
       const rows = keys.map((key) => saved.get(key));
-      if (rows.some((row) => !row))
+      if (!allowMissing && rows.some((row) => !row))
         fail(400, 'QA_UNKNOWN_PILOT_ID', 'Use warehouse IDs from the imported pilot snapshots.');
-      return rows.map((row) => ({ ...clone(row), mode }));
+      return rows.filter(Boolean).map((row) => ({ ...clone(row), mode }));
     }
     // Read fields and their revision counters from the same source DB snapshot.
-    return this.read((tx) => this.loadTx(tx, ids, mode));
+    return this.read((tx) => this.loadTx(tx, ids, mode, { allowMissing }));
   }
 
-  async loadTx(tx, ids, mode) {
+  async loadTx(tx, ids, mode, { allowMissing = false } = {}) {
     const warehouses = await tx.warehouse.findMany({ where: { id: { in: ids } }, select });
-    if (warehouses.length !== ids.length)
+    if (!allowMissing && warehouses.length !== ids.length)
       fail(404, 'QA_WAREHOUSE_NOT_FOUND', 'One or more warehouse IDs were not found.');
     const versions = await tx.warehouseFieldVersion.findMany({
       where: { warehouseId: { in: ids }, fieldKey: { in: Object.keys(registry) } },
@@ -90,6 +91,16 @@ class QaSource {
         capturedAt
       )
     );
+  }
+
+  async matchingIds(filters, { limit } = {}) {
+    if (this.mode !== 'warehouse') fail(409, 'QA_SOURCE_REQUIRED', 'Warehouse filters need the warehouse source.');
+    return this.read(async tx => {
+      const WarehouseService = require('../services/warehouseService');
+      const WarehouseModel = require('../models/warehouseModel');
+      const { where } = await new WarehouseService(new WarehouseModel(tx)).resolveSearch(filters);
+      return (await tx.warehouse.findMany({ where, select: { id: true }, orderBy: { id: 'asc' }, ...(limit ? { take: limit } : {}) })).map(row => row.id);
+    });
   }
 
   async scan(window, limit) {

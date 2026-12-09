@@ -41,7 +41,11 @@ const resultFor = (item) => ({
           ? 'PARTIAL'
           : 'COMPLETE'
   },
+  queue_stage: require('./queueFilters').effectiveStage?.(item.result) || item.result.stage,
   run_id: item.runId,
+  entered_by: item.snapshot.entered_by || null,
+  sent_by: item.sent_by || null,
+  waiting_days: Math.max(0, Math.floor(((item.result.stage === 'AI_REVIEW' ? Date.now() : Date.parse(item.result.last_modified_at) || item.createdAt.getTime()) - item.createdAt.getTime()) / 86400000)),
   source_captured_at_utc: item.snapshot.source_captured_at_utc || null,
   run_created_at: item.createdAt.toISOString()
 });
@@ -105,7 +109,12 @@ class QaService {
   }
 
   async summary(filters = {}) {
-    const stats = await this.repository.reviewStats(this.queueOptions(filters));
+    const options = this.queueOptions(filters);
+    if (this.source.mode === 'warehouse') {
+      options.warehouseIds = await this.source.matchingIds({ ...filters, sentBy: undefined, reviewStage: undefined });
+      options.search = '';
+    }
+    const stats = await this.repository.reviewStats(options);
     return {
       run_id: 'inbox',
       pending_warehouses: stats.warehouses,
@@ -186,6 +195,10 @@ class QaService {
     if (id !== 'inbox' && !(await this.repository.run(id)))
       fail(404, 'QA_RUN_NOT_FOUND', 'QA run not found.');
     const options = this.queueOptions({ page: 1, limit: 20, stage: 'AI_REVIEW', search: '', ...query, runId: id });
+    if (this.source.mode === 'warehouse') {
+      options.warehouseIds = await this.source.matchingIds({ ...query, sentBy: undefined, reviewStage: undefined });
+      options.search = '';
+    }
     return this.reviewPage(options);
   }
 
@@ -274,7 +287,7 @@ class QaService {
     };
   }
 
-  async admitSubmission(repo, rows, { skipDuplicates = false } = {}) {
+  async admitSubmission(repo, rows, { skipDuplicates = false, unreviewedOnly = false } = {}) {
     const ids = [...new Set(rows.filter((row) => !exclusion(row)).map((row) => row.warehouse_id))].sort(
       (a, b) => a - b
     );
@@ -293,9 +306,10 @@ class QaService {
       );
     }
     const duplicateIds = new Set(active.map((item) => item.warehouseId));
+    const reviewedIds = new Set(unreviewedOnly ? (await repo.previouslySubmittedIds(ids)).filter(id => !duplicateIds.has(id)) : []);
     return {
-      rows: rows.filter((row) => !duplicateIds.has(row.warehouse_id)),
-      duplicateIds: [...duplicateIds]
+      rows: rows.filter((row) => !duplicateIds.has(row.warehouse_id) && !reviewedIds.has(row.warehouse_id)),
+      duplicateIds: [...duplicateIds], reviewedIds: [...reviewedIds]
     };
   }
 
@@ -304,10 +318,16 @@ class QaService {
     body,
     actor,
     rows,
-    { forward = false, window = null, hasMore = false, duplicateIds = [] } = {}
+    { forward = false, window = null, hasMore = false, duplicateIds = [], reviewedIds = [], missingIds = [] } = {}
   ) {
     const requestHash = hash({ body, actor });
+    const summary = { sent: [], already_in_review: duplicateIds, already_reviewed: reviewedIds, not_peb: [], broker: [], not_found: missingIds };
+    for (const row of rows) {
+      const reason = exclusion(row);
+      summary[reason === 'SKIPPED_BROKER' ? 'broker' : reason ? 'not_peb' : 'sent'].push(row.warehouse_id);
+    }
     const metadata = {
+      submission_summary: summary,
       model: MODEL,
       mode: forward ? 'NEW_SUBMISSION' : body.mode || 'BACKFILL',
       profile: engine.profile,
@@ -350,10 +370,12 @@ class QaService {
         }
       });
     }
-    return { id: body.request_id, status: queued ? 'QUEUED' : 'COMPLETED', queued, skipped };
+    return { id: body.request_id, status: queued ? 'QUEUED' : 'COMPLETED', queued, skipped: skipped + duplicateIds.length + reviewedIds.length + missingIds.length, summary };
   }
 
-  async create(body, user) {
+  async create(body, user, { unreviewedOnly = false } = {}) {
+    // Include this server-only admission rule in the idempotency fingerprint.
+    if (unreviewedOnly) body = { ...body, unreviewed_only: true };
     const actor = actorFor(user);
     const result = await this.repository.transaction(async (repo) => {
       await repo.lock('qa-request:' + body.request_id);
@@ -361,11 +383,16 @@ class QaService {
       if (prior) {
         if (prior.requestHash !== hash({ body, actor }))
           fail(409, 'QA_IDEMPOTENCY_CONFLICT', 'Request ID was already used for a different operation.');
-        return { id: prior.id, status: 'QUEUED', replayed: true };
+        const summary = prior.metadata.submission_summary;
+        return { id: prior.id, status: summary?.sent.length ? 'QUEUED' : 'COMPLETED', replayed: true,
+          ...(summary ? { summary, queued: summary.sent.length, skipped: Object.entries(summary).filter(([key]) => key !== 'sent').reduce((n, [, ids]) => n + ids.length, 0) } : {}) };
       }
-      const rows = await this.source.load(body.warehouse_ids, body.mode);
-      await this.admitSubmission(repo, rows);
-      return this.enqueue(repo, body, actor, rows);
+      const rows = await this.source.load(body.warehouse_ids, body.mode, { allowMissing: true });
+      const found = new Set(rows.map(row => row.warehouse_id));
+      const admitted = await this.admitSubmission(repo, rows, { skipDuplicates: true, unreviewedOnly });
+      return this.enqueue(repo, body, actor, admitted.rows, {
+        duplicateIds: admitted.duplicateIds, reviewedIds: admitted.reviewedIds, missingIds: body.warehouse_ids.filter(id => !found.has(id))
+      });
     });
     void this.worker.drain();
     return result;
@@ -457,7 +484,7 @@ class QaService {
     return { ...(await this.status(result.id)), has_more: result.has_more ?? false };
   }
 
-  async confirm(repo, item, body, user, actor) {
+  async confirm(repo, item, body, user, actor, { dismiss = false } = {}) {
     const { runId, warehouseId: whid } = item;
     if ((await repo.run(runId)).metadata.execution_hash !== executionHash)
       fail(409, 'QA_EXECUTION_CHANGED', 'The QA policy or engine changed. Run a new batch before assigning.');
@@ -489,11 +516,15 @@ class QaService {
           version: item.result.version + 1,
           last_modified_at: new Date().toISOString()
         }
-      : applyDecision(clone(item.result), 'confirm', body, actor, {
+      : applyDecision(clone(item.result), dismiss ? 'dismiss' : 'confirm', body, actor, {
           assignees: setup.assignees || [],
           manualFields: contextFields(whid, setup)
         });
     const state = freshness(item.snapshot, current, updated);
+    if (dismiss && current && state.current) {
+      const changed = changedFields(item.snapshot, current);
+      if (changed.length) Object.assign(state, { current: false, reason: 'SOURCE_CHANGED', changed_fields: changed });
+    }
     if (!state.current) {
       updated.stage = 'STALE';
       updated.handoff = null;
@@ -595,8 +626,8 @@ class QaService {
         if (item.status === 'FAILED')
           fail(409, 'QA_EVALUATION_FAILED', 'Retry the failed evaluation before reviewing its columns.');
         updated =
-          operation === 'confirm'
-            ? await this.confirm(repo, item, body, user, actor)
+          ['confirm', 'dismiss'].includes(operation)
+            ? await this.confirm(repo, item, body, user, actor, { dismiss: operation === 'dismiss' })
             : applyDecision(clone(item.result), operation, body, actor);
         await repo.saveResult(runId, whid, updated);
       }

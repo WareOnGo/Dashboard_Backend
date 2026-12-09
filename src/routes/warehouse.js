@@ -1,3 +1,4 @@
+const { reviewFilterAccess } = require('../middleware/reviewFilterAccess');
 // src/routes/warehouse.js
 const express = require('express');
 const router = express.Router();
@@ -51,6 +52,7 @@ router.get('/:id/voice-notes/:noteId/playback',
 router.get('/', 
     authMiddleware.authenticateJWT,
     authMiddleware.requireAccess(CAPS.WAREHOUSE_VIEW_OWN),
+    reviewFilterAccess,
     warehouseController.getAllWarehouses
 );
 
@@ -67,6 +69,7 @@ router.get('/filter-options',
 router.get('/search', 
     authMiddleware.authenticateJWT,
     authMiddleware.requireAccess(CAPS.WAREHOUSE_VIEW_OWN),
+    reviewFilterAccess,
     warehouseController.searchWarehouses
 );
 
@@ -87,6 +90,7 @@ router.get('/statistics',
 router.get('/coordinates',
     authMiddleware.authenticateJWT,
     authMiddleware.requireAccess(CAPS.WAREHOUSE_VIEW_OWN),
+    reviewFilterAccess,
     warehouseController.getWarehouseCoordinates
 );
 

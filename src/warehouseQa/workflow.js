@@ -103,6 +103,20 @@ function applyDecision(row, operation, body, actor, { assignees = [], manualFiel
   const stamp = { adjudicated_by: actor.name, adjudicated_at: at };
   const candidate = row.candidates.find((c) => c.field_key === body.field_key);
   switch (operation) {
+    case 'approve': {
+      if (row.coverage.ai_status !== 'COMPLETED') conflict('Complete AI checks before approving this warehouse.');
+      for (const candidate of row.candidates.filter(c => c.source === 'MACHINE'))
+        adjudicate(candidate, { decision: 'APPROVED', note: body.note }, stamp);
+      break;
+    }
+    case 'dismiss': {
+      if (row.coverage.ai_status !== 'COMPLETED') conflict('Complete AI checks before dismissing this warehouse.');
+      for (const candidate of row.candidates)
+        adjudicate(candidate, { decision: 'REJECTED', reason: body.reason, note: body.note }, stamp);
+      row.stage = 'DISMISSED';
+      row.handoff = null;
+      break;
+    }
     case 'decision': {
       if (!candidate || candidate.source !== 'MACHINE') invalid('Select a machine-proposed column.');
       adjudicate(candidate, body, stamp);

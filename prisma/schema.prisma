@@ -138,6 +138,7 @@ model VerifiedNumber {
 
 /// This model contains an expression index which requires additional setup for migrations. Visit https://pris.ly/d/expression-indexes for more info.
 model Warehouse {
+  reviewStamp WarehouseReviewStamp?
   warehouseOwnerType          String?
   warehouseType               String
   address                     String
@@ -1311,4 +1312,23 @@ model WarehouseFieldEdit {
   source      String
   createdAt   DateTime @default(now())
   @@index([warehouseId, fieldKey, createdAt])
+}
+
+// Populated only by an admin. Database triggers invalidate the current stamp on
+// root or nested warehouse edits; the event table retains prior stamps.
+model WarehouseReviewStamp {
+  warehouseId   Int       @id
+  warehouse     Warehouse @relation(fields: [warehouseId], references: [id], onDelete: Cascade)
+  actor         Json
+  reviewedAt    DateTime  @default(now()) @db.Timestamptz(6)
+  invalidatedAt DateTime? @db.Timestamptz(6)
+}
+
+model WarehouseReviewStampEvent {
+  id          String   @id
+  warehouseId Int
+  actor       Json
+  revision    String
+  reviewedAt  DateTime @default(now()) @db.Timestamptz(6)
+  @@index([warehouseId, reviewedAt], map: "WarehouseReviewStampEvent_warehouse")
 }

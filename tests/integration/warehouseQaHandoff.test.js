@@ -805,7 +805,7 @@ test('a manual review created after evaluation keeps its assignee and comments d
   expect(joined.flags.find((flag) => flag.fieldKey === power).origin).toBe('AI');
 });
 
-test('an open manual review rejects a new QA batch without changing its notes or assignee', async () => {
+test('an open manual review is skipped without changing its notes or assignee', async () => {
   const manual = await fieldReviews.create(
     {
       requestId: randomUUID(),
@@ -816,16 +816,16 @@ test('an open manual review rejects a new QA batch without changing its notes or
     admin
   );
   const before = await fieldReviews.detail(manual.id, admin);
-  await expect(evaluated()).rejects.toMatchObject({ code: 'QA_WAREHOUSE_IN_PIPELINE' });
+  await expect(service.create({ request_id: randomUUID(), warehouse_ids: [whid], mode: 'BACKFILL', model: 'gpt-6.2-sol' }, admin)).resolves.toMatchObject({ queued: 0, skipped: 1 });
   expect(await fieldReviews.detail(manual.id, admin)).toEqual(before);
-  expect(await db.$queryRaw`SELECT count(*)::int AS count FROM "WarehouseQaRun"`).toEqual([{ count: 0 }]);
+  expect(await db.$queryRaw`SELECT count(*)::int AS count FROM "WarehouseQaItem"`).toEqual([{ count: 0 }]);
 });
 
 test('an assigned review blocks resubmission until the employee review is closed', async () => {
   const { run, review } = await evaluated();
   const saved = await confirm(run, approval(review));
   const assigned = await fieldReviews.detail(saved.handoff.review_id, employee);
-  await expect(evaluated()).rejects.toMatchObject({ code: 'QA_WAREHOUSE_IN_PIPELINE' });
+  await expect(service.create({ request_id: randomUUID(), warehouse_ids: [whid], mode: 'BACKFILL', model: 'gpt-6.2-sol' }, admin)).resolves.toMatchObject({ queued: 0, skipped: 1 });
   const flag = assigned.flags.find((item) => item.fieldKey === power);
   const submitted = await fieldReviews.respond(
     assigned.id,
@@ -840,7 +840,7 @@ test('an assigned review blocks resubmission until the employee review is closed
     },
     employee
   );
-  await expect(evaluated()).rejects.toMatchObject({ code: 'QA_WAREHOUSE_IN_PIPELINE' });
+  await expect(service.create({ request_id: randomUUID(), warehouse_ids: [whid], mode: 'BACKFILL', model: 'gpt-6.2-sol' }, admin)).resolves.toMatchObject({ queued: 0, skipped: 1 });
   const awaiting = submitted.flags.find((item) => item.id === flag.id);
   await fieldReviews.decide(
     assigned.id,
