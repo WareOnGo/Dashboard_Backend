@@ -3,10 +3,12 @@ const { Prisma } = require('@prisma/client');
 const { hash, fail } = require('./common');
 const { exclusion } = require('./eligibility');
 const insensitiveExact = require('../utils/insensitiveExact');
-const { stages, effectiveStage, senderSql } = require('./queueFilters');
+const warehouseReviewRevision = require('../utils/warehouseReviewRevision');
+const { stages, effectiveStage, stageSql, senderSql, manualSenderSql, idSetSql } = require('./queueFilters');
+const { eligibleSnapshot } = require('./repository');
+const { MODEL } = require('./modelConfig');
 const operationId = value => { const h = hash(value); return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`; };
 const blankSummary = () => ({ sent: [], already_in_review: [], already_reviewed: [], not_peb: [], broker: [], not_found: [] });
-const fingerprint = Prisma.sql`md5(to_jsonb(w)::text || coalesce((SELECT to_jsonb(d)::text FROM "WarehouseData" d WHERE d."warehouseId"=w.id),''))`;
 class QaOperations {
   constructor(service) { this.service = service; }
   native() {
@@ -18,15 +20,22 @@ class QaOperations {
       const [people, sources, senders] = await Promise.all([
         db.verifiedNumber.findMany({ where: { is_active: true }, select: { id: true, name: true, email: true } }),
         db.warehouse.findMany({ select: { uploadedBy: true, city: true, micromarket: true }, distinct: ['uploadedBy', 'city', 'micromarket'] }),
-        db.$queryRaw`SELECT DISTINCT ON (lower(btrim(actor->>'email'))) actor->>'email' AS email, actor->>'name' AS name FROM "WarehouseQaRun" WHERE coalesce(btrim(actor->>'email'),'')<>'' ORDER BY lower(btrim(actor->>'email')),"createdAt" DESC,id DESC`
+        db.$queryRaw`SELECT DISTINCT ON (email) email,name FROM (
+          SELECT lower(btrim(actor->>'email')) AS email,actor->>'name' AS name,"createdAt",id FROM "WarehouseQaRun"
+          UNION ALL SELECT lower(btrim("createdBy")),NULL::text,"createdAt",id FROM "WarehouseFieldReview"
+        ) senders WHERE coalesce(email,'')<>'' ORDER BY email,"createdAt" DESC,id DESC`
       ]);
-      const employees = new Map(people.filter(p => p.email).map(p => [p.email.toLowerCase(), { value: p.email, label: `${p.name} (${p.email})` }]));
-      for (const row of sources) if (row.uploadedBy && !employees.has(row.uploadedBy.toLowerCase()) && !people.some(p => p.name === row.uploadedBy))
+      const peopleByEmail = new Map(people.filter(p => p.email).map(p => [p.email.toLowerCase(), p]));
+      const knownNames = new Set(people.map(p => p.name));
+      const employees = new Map([...peopleByEmail].map(([email, person]) => [email, { value: person.email, label: `${person.name} (${person.email})` }]));
+      for (const row of sources) if (row.uploadedBy && !employees.has(row.uploadedBy.toLowerCase()) && !knownNames.has(row.uploadedBy))
         employees.set(row.uploadedBy.toLowerCase(), { value: row.uploadedBy, label: row.uploadedBy });
       return { employees: [...employees.values()].sort((a, b) => a.label.localeCompare(b.label)),
         cities: [...new Set(sources.map(r => r.city).filter(Boolean))].sort(),
         micromarkets: [...new Set(sources.flatMap(r => r.micromarket || []))].sort(),
-        senders: [{ value: 'auto', label: 'Auto' }, ...[...new Map(senders.map(p => [p.email.toLowerCase(), { value: p.email.toLowerCase(), label: p.name || p.email }])).values()]] };
+        senders: [{ value: 'auto', label: 'Auto' }, ...senders.map(p => ({
+          value: p.email, label: p.name || peopleByEmail.get(p.email)?.name || p.email
+        }))] };
     });
   }
   async counts(filters) {
@@ -35,18 +44,25 @@ class QaOperations {
     const ids = await this.service.source.matchingIds(base);
     if (!ids.length) return Object.fromEntries(stages.map(stage => [stage, 0]));
     const db = this.service.repository.db;
+    // Bind the inventory as one value and aggregate in PostgreSQL. This avoids
+    // the 32,767-parameter ceiling and transporting every evaluation's JSON.
+    const selectedIds = idSetSql(ids);
     const [ai, manual] = await Promise.all([
-      db.$queryRaw(Prisma.sql`SELECT i."warehouseId",i.result FROM "WarehouseQaItem" i JOIN "WarehouseQaRun" r ON r.id=i."runId"
-        WHERE i."warehouseId" IN (${Prisma.join(ids)}) AND i.result IS NOT NULL AND i.result->>'stage'<>'SUPERSEDED'
-        ${filters.sentBy ? Prisma.sql`AND (${senderSql(filters.sentBy, Prisma.sql`r.actor`)})` : Prisma.empty}`),
-      db.$queryRaw(Prisma.sql`SELECT DISTINCT r."warehouseId",CASE WHEN r."closedAt" IS NOT NULL THEN 'previous'
+      db.$queryRaw(Prisma.sql`SELECT stage,count(DISTINCT "warehouseId")::int AS count FROM (
+        SELECT i."warehouseId",${stageSql(Prisma.sql`i.result`)} AS stage FROM "WarehouseQaItem" i JOIN "WarehouseQaRun" r ON r.id=i."runId"
+        WHERE i."warehouseId" IN (${selectedIds}) AND i.result IS NOT NULL AND ${eligibleSnapshot(Prisma.sql`i.snapshot`)}
+        ${filters.sentBy ? Prisma.sql`AND (${senderSql(filters.sentBy, Prisma.sql`r.actor`)})` : Prisma.empty}
+        ) matched GROUP BY stage`),
+      db.$queryRaw(Prisma.sql`SELECT stage,count(DISTINCT "warehouseId")::int AS count FROM (
+        SELECT r."warehouseId",CASE WHEN r."closedAt" IS NOT NULL THEN 'previous'
         WHEN EXISTS (SELECT 1 FROM "WarehouseFieldFlag" f WHERE f."reviewId"=r.id AND f.status='AWAITING_ADMIN') THEN 'verify'
-        ELSE 'employee' END AS stage FROM "WarehouseFieldReview" r WHERE r."warehouseId" IN (${Prisma.join(ids)})`)
+        ELSE 'employee' END AS stage FROM "WarehouseFieldReview" r WHERE r."warehouseId" IN (${selectedIds})
+        ${filters.sentBy ? Prisma.sql`AND (${manualSenderSql(filters.sentBy, Prisma.sql`r."createdBy"`)})` : Prisma.empty}
+        ) matched GROUP BY stage`)
     ]);
-    const buckets = Object.fromEntries(stages.map(stage => [stage, new Set()]));
-    for (const item of ai) if (!exclusion(item.result)) buckets[effectiveStage(item.result)]?.add(item.warehouseId);
-    for (const item of manual) buckets[item.stage].add(item.warehouseId);
-    return Object.fromEntries(stages.map(stage => [stage, buckets[stage].size]));
+    const counts = Object.fromEntries(stages.map(stage => [stage, 0]));
+    for (const item of [...ai, ...manual]) if (Object.hasOwn(counts, item.stage)) counts[item.stage] = item.count;
+    return counts;
   }
   async preview(filters, user) {
     this.native();
@@ -90,14 +106,12 @@ class QaOperations {
       }
       return prior;
     });
-    if (saved && saved.requestHash !== requestHash) fail(409, 'QA_IDEMPOTENCY_CONFLICT', 'This request ID belongs to another selection.');
     if (saved?.response) return { ...saved.response, replayed: true };
-    if (!saved && preview.expires < Date.now()) fail(409, 'QA_PREVIEW_EXPIRED', 'The preview expired. Preview the selection again.');
-    if (body.confirmed_count !== preview.summary.sent.length) fail(409, 'QA_COUNT_CHANGED', 'Confirm the count from the current preview.');
-    const summary = { ...preview.summary, sent: [] }, runs = [];
+    const summary = Object.fromEntries(Object.entries(preview.summary).map(([reason, ids]) => [reason, reason === 'sent' ? [] : [...ids]]));
+    const runs = [];
     for (let offset = 0; offset < preview.summary.sent.length; offset += 100) {
       const result = await this.service.create({ request_id: operationId([body.request_id, body.preview_id, offset]),
-        warehouse_ids: preview.summary.sent.slice(offset, offset + 100), mode: 'BACKFILL', model: 'gpt-6.2-sol' }, user, { unreviewedOnly: true });
+        warehouse_ids: preview.summary.sent.slice(offset, offset + 100), mode: 'BACKFILL', model: MODEL }, user, { unreviewedOnly: true });
       runs.push(result.id);
       for (const [reason, ids] of Object.entries(result.summary)) summary[reason].push(...ids);
     }
@@ -115,20 +129,27 @@ class QaOperations {
       if (!warehouses.length) return [];
       const permitted = warehouses.map(w => w.id);
       const [items, stamps] = await Promise.all([
-        db.$queryRaw(Prisma.sql`SELECT DISTINCT ON ("warehouseId") * FROM "WarehouseQaItem"
+        db.$queryRaw(Prisma.sql`SELECT DISTINCT ON ("warehouseId") "warehouseId","runId",status,result FROM "WarehouseQaItem"
           WHERE "warehouseId" IN (${Prisma.join(permitted)}) ORDER BY "warehouseId","createdAt" DESC,"runId" DESC`),
-        db.$queryRaw(Prisma.sql`SELECT w.id,${fingerprint} AS revision,s.actor,s."reviewedAt" FROM "Warehouse" w
-          LEFT JOIN "WarehouseReviewStamp" s ON s."warehouseId"=w.id AND s."invalidatedAt" IS NULL WHERE w.id IN (${Prisma.join(permitted)})`)
+        db.$queryRaw(Prisma.sql`SELECT "warehouseId" AS id,actor,"reviewedAt" FROM "WarehouseReviewStamp"
+          WHERE "warehouseId" IN (${Prisma.join(permitted)}) AND "invalidatedAt" IS NULL`)
       ]);
+      const itemsById = new Map(items.map(item => [item.warehouseId, item]));
+      const stampsById = new Map(stamps.map(stamp => [stamp.id, stamp]));
       return warehouses.map(w => {
-        const item = items.find(i => i.warehouseId === w.id), stamp = stamps.find(s => s.id === w.id);
+        const item = itemsById.get(w.id), stamp = stampsById.get(w.id);
         const row = item?.result;
-        const visible = row && (user.isAdmin || row.candidates.every(c => c.decision !== 'PENDING') && row.version > 0);
-        return { warehouse_id: w.id, ...(user.isAdmin ? { revision: stamp?.revision, exclusion: exclusion({ fields: w }) } : {}),
+        // Versions also advance on failed-run retries. Only an actual admin
+        // decision on a completed evaluation makes an outcome uploader-visible.
+        const adjudicated = row && item.status === 'COMPLETED' && row.coverage.ai_status === 'COMPLETED' &&
+          (row.candidates.length ? row.candidates.every(c => ['APPROVED', 'REJECTED'].includes(c.decision))
+            : row.bulk_approval?.at || ['ASSIGNED', 'ASSIGNED_LOCAL', 'DISMISSED'].includes(row.stage));
+        const visible = row && (user.isAdmin || adjudicated);
+        return { warehouse_id: w.id, ...(user.isAdmin ? { exclusion: exclusion({ fields: w }) } : {}),
           reviewed: stamp?.reviewedAt ? { by: stamp.actor.name || stamp.actor.email, at: stamp.reviewedAt } : null,
           ...(visible ? { review: { run_id: item.runId, stage: effectiveStage(row), flag_count: row.candidates.length,
             approved: row.candidates.filter(c => c.decision === 'APPROVED').length, rejected: row.candidates.filter(c => c.decision === 'REJECTED').length } } : {}),
-          ...(user.isAdmin && item && !row ? { pending: ['QUEUED', 'RUNNING'].includes(item.status), run_id: item.runId } : {}) };
+          ...(user.isAdmin && item ? { pending: ['QUEUED', 'RUNNING'].includes(item.status), run_id: item.runId } : {}) };
       });
     });
   }
@@ -138,14 +159,15 @@ class QaOperations {
       const [warehouse] = await repo.db.$queryRaw`SELECT id FROM "Warehouse" WHERE id=${id} FOR UPDATE`;
       if (!warehouse) fail(404, 'QA_WAREHOUSE_NOT_FOUND', 'Warehouse not found.');
       await repo.db.$queryRaw`SELECT id FROM "WarehouseData" WHERE "warehouseId"=${id} FOR SHARE`;
-      const [current] = await repo.db.$queryRaw(Prisma.sql`SELECT ${fingerprint} AS revision FROM "Warehouse" w WHERE w.id=${id}`);
-      if (current.revision !== body.expected_revision) fail(409, 'QA_SOURCE_CHANGED', 'The warehouse changed. Refresh and check its details before marking Reviewed.');
+      const current = await repo.db.warehouse.findUnique({ where: { id }, include: { WarehouseData: true } });
+      const revision = warehouseReviewRevision(current);
+      if (revision !== body.expected_revision) fail(409, 'QA_SOURCE_CHANGED', 'The warehouse changed. Refresh and check its details before marking Reviewed.');
       const actor = require('./service').actorFor(user);
       const [stamp] = await repo.db.$queryRaw`INSERT INTO "WarehouseReviewStamp" ("warehouseId",actor,"reviewedAt","invalidatedAt")
         VALUES (${id},${JSON.stringify(actor)}::jsonb,now(),NULL) ON CONFLICT ("warehouseId") DO UPDATE
         SET actor=excluded.actor,"reviewedAt"=excluded."reviewedAt","invalidatedAt"=NULL RETURNING *`;
       await repo.db.$executeRaw`INSERT INTO "WarehouseReviewStampEvent" (id,"warehouseId",actor,revision,"reviewedAt")
-        VALUES (${randomUUID()},${id},${JSON.stringify(actor)}::jsonb,${current.revision},${stamp.reviewedAt})`;
+        VALUES (${randomUUID()},${id},${JSON.stringify(actor)}::jsonb,${revision},${stamp.reviewedAt})`;
       return { by: actor.name, at: stamp.reviewedAt };
     });
   }

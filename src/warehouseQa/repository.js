@@ -3,7 +3,7 @@ const { Prisma } = require('@prisma/client');
 const { fail } = require('./common');
 const { scope, allowedTypes, trimCharacters } = require('./eligibility');
 const json = JSON.stringify;
-const { stageSql, senderSql } = require('./queueFilters');
+const { stageSql, senderSql, idSetSql } = require('./queueFilters');
 const REVIEW_ACTIONS = ['DECISION', 'ADMIN_FLAGS', 'REMOVE_ADMIN_FLAG', 'REVIEW_CLEAN', 'CONFIRM', 'APPROVE', 'DISMISS'];
 function eligibleSnapshot(snapshot = Prisma.sql`snapshot`) {
   const text = (field) =>
@@ -90,7 +90,7 @@ class QaRepository {
     if (runId !== 'inbox') conditions.push(Prisma.sql`"runId"=${runId}`);
     if (stage !== 'all') conditions.push(stage === 'ASSIGNED_LOCAL'
       ? Prisma.sql`result->>'stage'=${stage}` : Prisma.sql`${stageSql()}=${stage}`);
-    if (warehouseIds) conditions.push(warehouseIds.length ? Prisma.sql`"warehouseId" IN (${Prisma.join(warehouseIds)})` : Prisma.sql`FALSE`);
+    if (warehouseIds) conditions.push(warehouseIds.length ? Prisma.sql`"warehouseId" IN (${idSetSql(warehouseIds)})` : Prisma.sql`FALSE`);
     if (sentBy) conditions.push(Prisma.sql`EXISTS (SELECT 1 FROM "WarehouseQaRun" r
       WHERE r.id="WarehouseQaItem"."runId" AND (${senderSql(sentBy, Prisma.sql`r.actor`)}))`);
     if (reviewerEmail) {
@@ -346,4 +346,4 @@ class QaRepository {
     return { ...state, max_concurrency: this.maxConcurrency };
   }
 }
-module.exports = { QaRepository };
+module.exports = { QaRepository, eligibleSnapshot };

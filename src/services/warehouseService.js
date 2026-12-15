@@ -6,6 +6,7 @@ const { editorIdentity } = require('../utils/editorIdentity');
 const { prepareAvailabilityUpdate, validateReviewAvailability } = require('../utils/availabilityReview');
 const { rankWarehouses, parseIdList } = require('../utils/warehouseSearchRanking');
 const { refreshCoordinates } = require('../utils/googleMaps/refreshCoordinates');
+const warehouseReviewRevision = require('../utils/warehouseReviewRevision');
 
 /** Server-side pagination defaults for the warehouse list. */
 const DEFAULT_PAGE_SIZE = 20;
@@ -687,7 +688,7 @@ class WarehouseService extends BaseService {
         if (!warehouse) return null;
 
         // Apply any business transformations
-        const transformed = { ...warehouse };
+        const transformed = { ...warehouse, review_revision: warehouseReviewRevision(warehouse) };
 
         // Ensure consistent data structure
         if (!transformed.WarehouseData) {

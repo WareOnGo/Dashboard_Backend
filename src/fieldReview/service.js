@@ -22,6 +22,7 @@ const { validateFormChanges } = require('../utils/formChanges');
 const { refreshCoordinates } = require('../utils/googleMaps/refreshCoordinates');
 const WarehouseModel = require('../models/warehouseModel');
 const WarehouseService = require('../services/warehouseService');
+const { values: filterValues } = require('../warehouseQa/queueFilters');
 const { mimeKind, kinds: mediaKinds, warehouseMedia } = require('./media');
 const { registerWarehouseImages } = require('../models/imagePipelineRepository.cjs');
 const {
@@ -1145,6 +1146,7 @@ class FieldReviewService {
     limit = 12,
     assigneeId,
     reviewerEmail,
+    sentBy,
     sort = 'newest',
     ...filters
   } = {}) {
@@ -1173,7 +1175,9 @@ class FieldReviewService {
       const ids = (await tx.warehouse.findMany({ where, select: { id: true } })).map(w => w.id);
       const base = {
         ...scope,
-        warehouseId: { in: ids }
+        warehouseId: { in: ids },
+        ...(sentBy ? { OR: filterValues(sentBy).filter(value => value !== 'auto')
+          .map(email => ({ createdBy: insensitiveExact(email) })) } : {})
       };
       const states = {
         current: {

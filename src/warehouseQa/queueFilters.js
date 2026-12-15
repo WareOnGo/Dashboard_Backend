@@ -4,6 +4,9 @@ const { fail } = require('./common');
 const insensitiveExact = require('../utils/insensitiveExact');
 const stages = ['AI_REVIEW', 'APPROVED', 'ASSIGNED', 'STALE', 'DISMISSED', 'employee', 'verify', 'previous'];
 const values = text => (text || '').split(',').map(s => s.trim()).filter(Boolean);
+// Inventory filters are unbounded by the page size. Bind one JSON array rather
+// than one SQL parameter per warehouse, including in queue pages and metrics.
+const idSetSql = ids => Prisma.sql`SELECT value::integer FROM jsonb_array_elements_text(${JSON.stringify(ids)}::jsonb)`;
 const csv = z.string().trim().min(1).max(5000).refine(s => s.split(',').length <= 100 && s.split(',').every(v => v.trim()), 'Choose at most 100 non-empty values.');
 const day = z.iso.date();
 const queryFields = {
@@ -16,7 +19,8 @@ const queryFields = {
 const stageSql = (result = Prisma.sql`result`) => Prisma.sql`CASE
   WHEN ${result}->>'stage'='ASSIGNED_LOCAL' THEN 'APPROVED'
   WHEN ${result}->>'stage'='AI_REVIEW'
-    AND EXISTS (SELECT 1 FROM jsonb_array_elements(${result}->'candidates') c WHERE c->>'decision'='APPROVED')
+    AND (EXISTS (SELECT 1 FROM jsonb_array_elements(${result}->'candidates') c WHERE c->>'decision'='APPROVED')
+      OR (jsonb_array_length(${result}->'candidates')=0 AND ${result}->'bulk_approval'->>'at' IS NOT NULL))
     AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(${result}->'candidates') c WHERE c->>'decision'='PENDING')
     THEN 'APPROVED' ELSE ${result}->>'stage' END`;
 const senderSql = (sentBy, actor) => {
@@ -26,6 +30,10 @@ const senderSql = (sentBy, actor) => {
     ...(selected.includes('auto') ? [Prisma.sql`${actor}->>'id'=${'warehouse-qa-cron'}`] : []),
     ...(email.length ? [Prisma.sql`lower(btrim(${actor}->>'email')) IN (${Prisma.join(email)})`] : [])
   ], ' OR ');
+};
+const manualSenderSql = (sentBy, createdBy) => {
+  const emails = values(sentBy).filter(value => value !== 'auto').map(value => value.toLowerCase());
+  return emails.length ? Prisma.sql`lower(btrim(${createdBy})) IN (${Prisma.join(emails)})` : Prisma.sql`FALSE`;
 };
 
 async function extraWhere(db, filters) {
@@ -53,7 +61,8 @@ async function extraWhere(db, filters) {
   if (filters.reviewStage) {
     const stage = filters.reviewStage;
     if (['employee', 'verify', 'previous'].includes(stage)) {
-      predicates.push(Prisma.sql`EXISTS (SELECT 1 FROM "WarehouseFieldReview" r WHERE r."warehouseId"=w.id AND
+      predicates.push(Prisma.sql`EXISTS (SELECT 1 FROM "WarehouseFieldReview" r WHERE r."warehouseId"=w.id
+        ${filters.sentBy ? Prisma.sql`AND (${manualSenderSql(filters.sentBy, Prisma.sql`r."createdBy"`)})` : Prisma.empty} AND
         ${stage === 'previous' ? Prisma.sql`r."closedAt" IS NOT NULL` : Prisma.sql`r."closedAt" IS NULL AND
           ${stage === 'employee' ? Prisma.sql`NOT` : Prisma.empty} EXISTS
           (SELECT 1 FROM "WarehouseFieldFlag" f WHERE f."reviewId"=r.id AND f.status='AWAITING_ADMIN')`})`);
@@ -78,5 +87,7 @@ async function extraWhere(db, filters) {
   }
   return clauses.length ? { AND: clauses } : {};
 }
-const effectiveStage = row => row.stage === 'ASSIGNED_LOCAL' || (row.stage === 'AI_REVIEW' && row.candidates.some(c => c.decision === 'APPROVED') && row.candidates.every(c => c.decision !== 'PENDING')) ? 'APPROVED' : row.stage;
-module.exports = { effectiveStage, stages, values, queryFields, stageSql, senderSql, extraWhere };
+const effectiveStage = row => row.stage === 'ASSIGNED_LOCAL' || (row.stage === 'AI_REVIEW' &&
+  (row.candidates.some(c => c.decision === 'APPROVED') || !row.candidates.length && row.bulk_approval?.at) &&
+  row.candidates.every(c => c.decision !== 'PENDING')) ? 'APPROVED' : row.stage;
+module.exports = { effectiveStage, stages, values, queryFields, stageSql, senderSql, manualSenderSql, idSetSql, extraWhere };

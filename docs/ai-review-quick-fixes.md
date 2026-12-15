@@ -1,5 +1,8 @@
 # AI review queue quick fixes — 10 December 2026
 
+The follow-up [adversarial review](ai-review-adversarial-review.md) records five
+reproduced issues, their fixes, and the final verification of this branch.
+
 Implements the 9 December PRD, “AI review queue: quick fixes,” on the
 `codex/ai-review-quick-fixes` branches in the backend and dashboard repositories.
 The two releases belong together. Existing warehouse values and the Verified
@@ -70,6 +73,9 @@ literally.
 3. Build/install the backend normally (`npm ci` generates its Prisma client),
    release the backend, then release the matching dashboard. Retain the existing
    backend-only AI secrets and worker concurrency settings.
+   Stamp revisions now accompany warehouse details, and status responses no
+   longer supply a separate revision. Cached older dashboards safely disable
+   Reviewed until users load the matching frontend.
 4. In the deployed environment, check admin config/health, then use an authorized
    small PEB/non-PEB selection to verify the send summary, worker completion,
    Reviewed/edit invalidation and restricted employee result visibility.
@@ -80,7 +86,7 @@ Rollback the dashboard before the backend. Retain the additive tables, triggers
 and audit history; existing employee assignments continue through their normal
 workflow. No production deployment or migration was performed during this work.
 
-## Verification
+## Initial implementation verification
 
 New/modified unit tests accompany admission, filters, imports, bulk operations,
 authorization, queue controls and retry handling. Disposable PostGIS integration

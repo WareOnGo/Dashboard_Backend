@@ -23,7 +23,7 @@ test('queue sender filters use the saved batch actor; sort and ID filters preced
   await repo.reviewPage({ sentBy: 'auto,admin@example.com', warehouseIds: [7, 9], sort: 'most_flags', stage: 'APPROVED' });
   const sql = db.$queryRaw.mock.calls[0][0];
   expect(sql.text).toContain('WarehouseQaRun');
-  expect(sql.values).toEqual(expect.arrayContaining(['warehouse-qa-cron', 'admin@example.com', 7, 9]));
+  expect(sql.values).toEqual(expect.arrayContaining(['warehouse-qa-cron', 'admin@example.com', '[7,9]']));
   expect(sql.text).toMatch(/ORDER BY jsonb_array_length.*DESC/s);
   expect(stageSql().text).toContain('APPROVED');
 });

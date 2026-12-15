@@ -15,6 +15,10 @@ const repository = new QaRepository(db);
 const source = new QaSource({ repository, sourceDb: () => db, mode: 'warehouse' });
 const service = new QaService({ repository, source, worker: { drain: async () => {} }, handoffMode: 'field-review', fieldReviews: new FieldReviewService(db) });
 const ops = new QaOperations(service);
+const WarehouseModel = require('../../src/models/warehouseModel');
+const WarehouseService = require('../../src/services/warehouseService');
+const dashboard = new WarehouseService(new WarehouseModel(db));
+const displayedWarehouse = async id => (await dashboard.getAllWarehouses({ ids: String(id) })).data[0];
 const admin = { id: 1, name: 'Nihas', email: 'nihas@example.com', isAdmin: true };
 const employee = { id: 2, name: 'Prem', email: 'prem@example.com', isAdmin: false };
 const send = ids => service.create({ request_id: randomUUID(), warehouse_ids: ids, mode: 'BACKFILL', model: 'gpt-6.2-sol' }, admin);
@@ -86,14 +90,14 @@ test('stage counts and dashboard filters keep a sender attached to the same revi
   expect(await source.matchingIds({ sentBy: admin.email, reviewStage: 'DISMISSED' })).toEqual([101]);
 });
 test('Reviewed is independent of Verified and clears after root and nested edits, with stale stamps rejected', async () => {
-  const [before] = await ops.summaries([101], admin);
-  const stamp = await ops.stamp(101, { expected_revision: before.revision }, admin);
+  const before = await displayedWarehouse(101);
+  const stamp = await ops.stamp(101, { expected_revision: before.review_revision }, admin);
   expect(stamp.by).toBe(admin.name);
   expect(await source.matchingIds({ reviewedStatus: 'reviewed' })).toEqual([101]);
   await db.warehouse.update({ where: { id: 101 }, data: { city: 'Mumbai' } });
   expect((await ops.summaries([101], admin))[0].reviewed).toBeNull();
-  await expect(ops.stamp(101, { expected_revision: before.revision }, admin)).rejects.toMatchObject({ code: 'QA_SOURCE_CHANGED' });
-  await ops.stamp(101, { expected_revision: (await ops.summaries([101], admin))[0].revision }, admin);
+  await expect(ops.stamp(101, { expected_revision: before.review_revision }, admin)).rejects.toMatchObject({ code: 'QA_SOURCE_CHANGED' });
+  await ops.stamp(101, { expected_revision: (await displayedWarehouse(101)).review_revision }, admin);
   await db.warehouseData.update({ where: { warehouseId: 101 }, data: { powerKva: '200' } });
   expect(await source.matchingIds({ reviewedStatus: 'reviewed' })).toEqual([]);
   expect(await db.$queryRaw`SELECT count(*)::int AS n FROM "WarehouseReviewStampEvent"`).toEqual([{ n: 2 }]);
@@ -141,4 +145,64 @@ test('manual queue sorting, full search and the shared stage counts match the wa
   expect(await ops.counts({})).toMatchObject({ employee: 1, verify: 1 });
   expect(await source.matchingIds({ reviewStage: 'verify' })).toEqual([102]);
   expect(await source.matchingIds({ reviewStage: 'employee' })).toEqual([101]);
+});
+
+test('manual sender filtering cannot borrow a matching sender from a different historical review', async () => {
+  await db.verifiedNumber.update({ where: { id: 2 }, data: { editOwnWarehouseEntries: true } });
+  const other = { id: 3, email: 'other-admin@example.com', name: 'Other admin', isAdmin: true };
+  await db.verifiedNumber.create({ data: { ...other, isAdmin: undefined, phone_number: 'other-admin', is_active: true, adminAccess: true } });
+  const create = who => service.fieldReviews.create({ requestId: randomUUID(), warehouseId: 101,
+    fields: [{ key: 'ratePerSqft', comment: 'Please confirm.' }] }, who);
+  const old = await create(admin);
+  await db.warehouseFieldReview.update({ where: { id: old.id }, data: { closedAt: new Date() } });
+  await db.warehouseFieldFlag.updateMany({ where: { reviewId: old.id }, data: { status: 'CANCELLED' } });
+  const current = await create(other);
+  expect((await service.fieldReviews.list(admin, { view: 'employee', sentBy: admin.email })).data).toEqual([]);
+  expect((await service.fieldReviews.list(admin, { view: 'employee', sentBy: other.email })).data.map(r => r.id)).toEqual([current.id]);
+  expect(await ops.counts({ sentBy: admin.email })).toMatchObject({ employee: 0, previous: 1 });
+  expect(await source.matchingIds({ reviewStage: 'employee', sentBy: admin.email })).toEqual([]);
+  expect(await source.matchingIds({ reviewStage: 'previous', sentBy: admin.email })).toEqual([101]);
+  expect((await ops.options()).senders.map(s => s.value)).toEqual(expect.arrayContaining([admin.email, other.email]));
+});
+
+test('Reviewed rejects an edit between loading dashboard details and loading review status', async () => {
+  const displayed = await displayedWarehouse(101);
+  expect(displayed.review_revision).toMatch(/^[a-f0-9]{32}$/);
+  await db.warehouseData.update({ where: { warehouseId: 101 }, data: { powerKva: '250' } });
+  await ops.summaries([101], admin);
+  await expect(ops.stamp(101, { expected_revision: displayed.review_revision }, admin)).rejects.toMatchObject({ code: 'QA_SOURCE_CHANGED' });
+  const refreshed = await displayedWarehouse(101);
+  await expect(ops.stamp(101, { expected_revision: refreshed.review_revision }, admin)).resolves.toMatchObject({ by: admin.name });
+});
+
+test('stage counts support an inventory larger than the SQL parameter limit', async () => {
+  await send([101]); await complete();
+  const match = jest.spyOn(source, 'matchingIds').mockResolvedValue(Array.from({ length: 40000 }, (_, index) => index + 1));
+  try {
+    expect(await ops.counts({})).toMatchObject({ AI_REVIEW: 1 });
+    const queue = await service.list('inbox', { stage: 'AI_REVIEW' });
+    expect(queue.total).toBe(1);
+    expect(queue.warehouses.map(w => w.warehouse_id)).toEqual([101]);
+  }
+  finally { match.mockRestore(); }
+});
+
+test('a failed run retried into a clean evaluation stays private until an admin explicitly approves it', async () => {
+  const run = await send([101]);
+  const engine = require('../../src/warehouseQa/engine');
+  const { QaWorker } = require('../../src/warehouseQa/worker');
+  let item = await repository.claim();
+  await repository.finish(item, { result: engine.failed(item.snapshot, item.snapshot.as_of_date, 'gpt-6.2-sol', 'QA_OPENAI_HTTP_401'), error: 'QA_OPENAI_HTTP_401' });
+  await service.mutate(run.id, 101, 'retry', { request_id: randomUUID(), expected_version: 0 }, admin);
+  expect((await ops.summaries([101], admin))[0]).toMatchObject({ pending: true, run_id: run.id });
+  expect((await ops.summaries([101], employee))[0]).not.toHaveProperty('review');
+  item = await repository.claim();
+  const worker = new QaWorker({ repository, inference: { evaluate: async snapshot => ({ result: { ...result(snapshot), candidates: [] } }) } });
+  await worker.process(item);
+  expect((await ops.summaries([101], employee))[0]).not.toHaveProperty('review');
+  await service.mutate(run.id, 101, 'approve', { request_id: randomUUID(), expected_version: 2, note: 'Checked the clean evaluation.' }, admin);
+  expect((await ops.summaries([101], employee))[0]).toMatchObject({ review: { stage: 'APPROVED', flag_count: 0 } });
+  expect((await service.list('inbox', { stage: 'APPROVED' })).warehouses.map(w => w.warehouse_id)).toEqual([101]);
+  expect(await source.matchingIds({ reviewStage: 'APPROVED' })).toEqual([101]);
+  expect(await ops.counts({})).toMatchObject({ APPROVED: 1, AI_REVIEW: 0 });
 });

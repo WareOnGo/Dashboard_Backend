@@ -27,6 +27,13 @@ test('bulk approval records a decision for every AI flag but leaves assignment f
   expect(approved.candidates.every(c => c.decision === 'APPROVED' && c.admin_note === 'Checked all selected flags.')).toBe(true);
   expect(approved.handoff).toBeFalsy();
 });
+test('approving a clean evaluation leaves Pending review and records who approved it', () => {
+  const { effectiveStage } = require('../../src/warehouseQa/queueFilters');
+  const original = { ...result(row()), candidates: [] };
+  const approved = applyDecision(original, 'approve', { expected_version: 0, note: 'Checked the clean evaluation.' }, { name: 'Admin' });
+  expect(effectiveStage(approved)).toBe('APPROVED');
+  expect(approved.bulk_approval).toMatchObject({ by: 'Admin', note: 'Checked the clean evaluation.' });
+});
 test('bulk dismissal retains and rejects human findings alongside every AI finding', () => {
   const original = result(row());
   const key = Object.keys(original.fields).find(key => !original.candidates.some(candidate => candidate.field_key === key));

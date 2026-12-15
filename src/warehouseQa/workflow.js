@@ -102,11 +102,15 @@ function applyDecision(row, operation, body, actor, { assignees = [], manualFiel
   const at = new Date().toISOString();
   const stamp = { adjudicated_by: actor.name, adjudicated_at: at };
   const candidate = row.candidates.find((c) => c.field_key === body.field_key);
+  // Approval of a clean evaluation has no candidate decision to carry its
+  // evidence. Keep an explicit record, invalidated by later review edits.
+  delete row.bulk_approval;
   switch (operation) {
     case 'approve': {
       if (row.coverage.ai_status !== 'COMPLETED') conflict('Complete AI checks before approving this warehouse.');
       for (const candidate of row.candidates.filter(c => c.source === 'MACHINE'))
         adjudicate(candidate, { decision: 'APPROVED', note: body.note }, stamp);
+      row.bulk_approval = { by: actor.name, at, note: body.note };
       break;
     }
     case 'dismiss': {
