@@ -1,10 +1,25 @@
 # Warehouse form rollout
 
+## Deferred warehouse retry release
+
+**18 December 2026 · Deployment on hold.** Keep the three `codex/warehouse-retry-20261218` branches off `main` until the team resumes this work. The API and Dashboard deploy independently on pushes to `main`. The retry changes use the existing `StagedWarehouse` table.
+
+The companion branches are [Dashboard](https://github.com/WareOnGo/WAG_Dashboard/tree/codex/warehouse-retry-20261218) and [Scout](https://github.com/WareOnGo/Scout-Frontend/tree/codex/warehouse-retry-20261218). The tested application commits were API `c5b518c`, Dashboard `c8ae57b` and Scout `c268aac`. Dashboard also has a test-only fix in `90621da`.
+
+### When work resumes
+
+- [ ] Decide how to handle permanent deletion. In local PostgreSQL, deleting an approved staging row left its master warehouse live. Retrying the same form then published a second warehouse. The proposed fix is to prevent permanent deletion while the linked warehouse exists. Agree on the behavior and add a regression test before release.
+- [ ] Compare all three branches with current `main`. Rerun the [release checks](#release-checks) and verify that existing clients still work with the updated API.
+- [ ] After approval, deploy the API first. On 18 December, both production preflights returned HTTP 200 but omitted `Idempotency-Key` from the allowed headers. Recheck `OPTIONS /api/warehouses` and `OPTIONS /api/warehouses/scout` from their actual client origins. Confirm the proxy forwards the header in a deployment test environment.
+- [ ] Release the clients only after both checks pass. Verify a lost response and retry creates one submission. If rollback is needed, roll the clients back first. Remove the hold notices when the rollout is complete.
+
+## Warehouse form requirements
+
 The Scout and dashboard forms and their API routes enforce the required PPT v3 answers, with the BTS exceptions below. There is no environment flag or activation step. Outside those exceptions, existing blanks and unchanged legacy formats remain saveable; saved answers cannot be cleared. Measurements still use the existing string columns, for example `50 feet`; this release needs no schema migration.
 
 Google pin verification is deferred on new Scout/dashboard submissions. Editing an existing Maps URL refreshes its coordinates before saving; unresolved links block that edit. Unchanged URLs do not trigger a lookup. Partner ingest keeps its existing coordinate enrichment.
 
-Release the backend with both updated frontends. Older clients cannot submit incomplete new records and need to reload to edit protected answers with the required snapshot. Let users finish or copy unfinished entries before refreshing: the dashboard does not persist unfinished edits across reloads.
+Older clients cannot submit incomplete new records and need to reload to edit protected answers with the required snapshot. Let users finish or copy unfinished entries before refreshing because the dashboard does not persist unfinished edits across reloads.
 
 Tests cover rejected incomplete new submissions, preserved legacy edits, international contact numbers, unit display and saving while Maps is unavailable.
 
