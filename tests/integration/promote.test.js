@@ -39,7 +39,11 @@ afterAll(async () => {
 });
 const state = async () => (await prisma.$queryRawUnsafe(`SELECT * FROM "StagedWarehouse" WHERE id='fixture'`))[0];
 test('approval commits the warehouse, coordinates, original media, link and captured event together', async () => {
+    const start = Date.now();
     const result = await model.promote('fixture', payload(), reviewer);
+    const reviewedAt = (await state()).reviewedAt.getTime();
+    expect(reviewedAt).toBeGreaterThanOrEqual(start);
+    expect(reviewedAt).toBeLessThanOrEqual(Date.now());
     expect(result.media).toEqual(media); expect(result.createdAt).toBeInstanceOf(Date);
     expect(result.WarehouseData.latitude).toBe(12.9);
     expect(result).not.toHaveProperty('internalOnly');

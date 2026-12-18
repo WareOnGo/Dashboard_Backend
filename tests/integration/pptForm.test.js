@@ -238,3 +238,256 @@ test.each([false, true])('a Maps edit after reading a manual coordinate update l
     const saved = await read(row.id);
     expect(saved.WarehouseData || saved).toMatchObject({ latitude: 15, longitude: 80 });
 });
+
+describe('one receipt per warehouse form', () => {
+    const { randomUUID } = require('node:crypto');
+    const { toSubmissionResult } = require('../../src/utils/submissionResult');
+    const user = { id: 'a', email: 'qa@example.test' };
+    const form = () => ({ idempotencyKey: randomUUID(), user, submission: input() });
+
+    test.each([false, true])('simultaneous retries run approval once and return the same receipt (auto=%s)', async auto => {
+        const policy = { getAutoApprove: jest.fn(async () => auto) };
+        const endpoint = new StagingService(stagedModel, service, policy);
+        const data = form();
+        const before = [await db.stagedWarehouse.count(), await db.warehouse.count()];
+        const results = await Promise.all(Array.from({ length: 6 }, () => endpoint.createDashboardSubmission(data)));
+        const receipt = toSubmissionResult(results[0]);
+        expect(results.map(toSubmissionResult)).toEqual(Array(6).fill(receipt));
+        expect(receipt.autoApproved).toBe(auto);
+        expect(results.filter(row => !row.replayed)).toHaveLength(1);
+        expect(policy.getAutoApprove).toHaveBeenCalledTimes(1);
+        expect(await db.stagedWarehouse.count()).toBe(before[0] + 1);
+        expect(await db.warehouse.count()).toBe(before[1] + Number(auto));
+        const row = await stagedModel.findByStagedId(receipt.submissionId);
+        expect(require('../../src/validators/stagingValidator').idSchema.safeParse({ id: row.id }).success).toBe(true);
+        expect(row.rawPayload).toEqual(JSON.parse(JSON.stringify(data.submission)));
+        expect(row.reviewMeta.submission.receipt).toEqual(receipt);
+        expect(JSON.stringify(row)).not.toContain(data.idempotencyKey);
+
+        // A retry describes the original save. It cannot undo a later decision.
+        const reviewer = { email: 'reviewer@example.test' };
+        if (auto) await endpoint.reopenSubmission(row.id, reviewer);
+        else await endpoint.approveSubmission(row.id, reviewer);
+        const retry = await endpoint.createDashboardSubmission(data);
+        expect(toSubmissionResult(retry)).toEqual(receipt);
+        expect(policy.getAutoApprove).toHaveBeenCalledTimes(1);
+        expect(await db.stagedWarehouse.count()).toBe(before[0] + 1);
+        expect(await db.warehouse.count()).toBe(before[1] + Number(!auto));
+        expect((await stagedModel.findByStagedId(row.id)).reviewStatus).toBe(auto ? 'PENDING' : 'APPROVED');
+    });
+
+    test('edits and rejection keep the original receipt and other review metadata intact', async () => {
+        const data = form();
+        const reviewer = { email: 'reviewer@example.test' };
+        const endpoint = new StagingService(stagedModel, service, { getAutoApprove: async () => false });
+        const decide = jest.spyOn(endpoint, 'maybeAutoApprove').mockImplementationOnce(async row => {
+            await db.stagedWarehouse.update({ where: { id: row.id },
+                data: { reviewMeta: { ...row.reviewMeta, provenance: 'review fixture' } } });
+            return row;
+        });
+        const first = await endpoint.createDashboardSubmission(data);
+        await editStaged(first.id, { city: 'Another city' }, first);
+        await endpoint.rejectSubmission(first.id, reviewer, 'Address needs confirmation');
+        const retry = await endpoint.createDashboardSubmission(data);
+        expect(toSubmissionResult(retry)).toEqual(toSubmissionResult(first));
+        expect(decide).toHaveBeenCalledTimes(1);
+        expect(await stagedModel.findByStagedId(first.id)).toMatchObject({
+            reviewStatus: 'REJECTED', city: 'Another city', reviewMeta: { provenance: 'review fixture' },
+        });
+    });
+
+    test('only the same submitter, source, key and content replay a saved form', async () => {
+        const endpoint = new StagingService(stagedModel, service, { getAutoApprove: async () => false });
+        const data = form();
+        const save = overrides => endpoint.createDashboardSubmission({ ...data, ...overrides });
+        const first = await save({});
+        const reordered = Object.fromEntries(Object.entries(data.submission).reverse());
+        expect((await save({ submission: reordered })).id).toBe(first.id);
+        await expect(save({ submission: { ...data.submission, city: 'Changed' } })).rejects.toMatchObject({ statusCode: 409 });
+        await expect(save({ idempotencyKey: 'bad' })).rejects.toMatchObject({ statusCode: 400 });
+        const second = await save({ idempotencyKey: randomUUID() });
+        const other = await save({ user: { id: 'b', email: 'other@example.test' } });
+        const scout = await endpoint.createScoutSubmission({ ...data, scout: user });
+        expect(new Set([first.id, second.id, other.id, scout.id]).size).toBe(4);
+    });
+
+    test('a failed insert releases the key so a retry can create the row', async () => {
+        const endpoint = new StagingService(stagedModel, service, { getAutoApprove: async () => false });
+        const data = form();
+        const before = await db.stagedWarehouse.count();
+        await db.$executeRawUnsafe('ALTER TABLE "StagedWarehouse" ADD CONSTRAINT block_insert CHECK (false) NOT VALID');
+        try {
+            await expect(endpoint.createDashboardSubmission(data)).rejects.toThrow();
+            expect(await db.stagedWarehouse.count()).toBe(before);
+        } finally {
+            await db.$executeRawUnsafe('ALTER TABLE "StagedWarehouse" DROP CONSTRAINT block_insert');
+        }
+        await expect(endpoint.createDashboardSubmission(data)).resolves.toMatchObject({ reviewStatus: 'PENDING' });
+        expect(await db.stagedWarehouse.count()).toBe(before + 1);
+    });
+
+    test('Scout can replay a receipt after attachment access expires without claiming the file again', async () => {
+        const voice = { withAttachments: jest.fn(async (notes, scout, save) => save([{ ...notes[0], storageKey: 'private' }])) };
+        const endpoint = new StagingService(stagedModel, service, { getAutoApprove: async () => false }, voice);
+        const data = { scout: user, submission: { ...input(), scoutVoiceNotes: [{ id: randomUUID() }] }, idempotencyKey: randomUUID() };
+        const first = await endpoint.createScoutSubmission(data);
+        voice.withAttachments.mockRejectedValue(new Error('expired'));
+        const replay = await endpoint.createScoutSubmission(data);
+        expect(toSubmissionResult(replay)).toEqual(toSubmissionResult(first));
+        expect(voice.withAttachments).toHaveBeenCalledTimes(1);
+        expect(JSON.stringify(replay)).not.toContain('private');
+    });
+
+    test('a voice note cannot substitute for the form key or replay later reviewer changes', async () => {
+        const VoiceNoteService = require('../../src/services/voiceNoteService');
+        const voice = new VoiceNoteService(db);
+        const asset = { id: randomUUID(), createdAt: new Date(), storageKey: 'private/audio.m4a' };
+        // Stub only the upload and lease. Look up parent references in PostgreSQL.
+        jest.spyOn(voice, 'requireEnabled').mockImplementation(() => {});
+        jest.spyOn(voice, 'ownAsset').mockResolvedValue(asset);
+        jest.spyOn(voice, 'assets', 'get').mockReturnValue({ updateMany: async () => ({ count: 1 }) });
+        const endpoint = new StagingService(stagedModel, service, { getAutoApprove: async () => false }, voice);
+        const data = { scout: user, submission: { ...input(), scoutVoiceNotes: [{ id: asset.id }] }, idempotencyKey: randomUUID() };
+        const first = await endpoint.createScoutSubmission(data);
+        await editStaged(first.id, { city: 'Reviewer correction' });
+        await expect(endpoint.createScoutSubmission({ ...data, idempotencyKey: randomUUID() }))
+            .rejects.toMatchObject({ statusCode: 409 });
+
+        // Simulate the concurrent insert landing between the initial lookup
+        // and the recording claim. The original receipt still wins.
+        jest.spyOn(db.stagedWarehouse, 'findUnique').mockResolvedValueOnce(null);
+        const replay = await endpoint.createScoutSubmission(data);
+        expect(replay.replayed).toBe(true);
+        expect(toSubmissionResult(replay)).toEqual(toSubmissionResult(first));
+        const legacy = await endpoint.createScoutSubmission({ ...data, idempotencyKey: undefined });
+        expect(legacy.replayed).toBe(true);
+        expect(toSubmissionResult(legacy)).toEqual(toSubmissionResult(first));
+    });
+
+    test('recovery after a manual approval never returns reviewer edits or calls it auto-approved', async () => {
+        const endpoint = new StagingService(stagedModel, service, { getAutoApprove: async () => false });
+        const data = form();
+        jest.spyOn(endpoint, 'maybeAutoApprove').mockRejectedValueOnce(new Error('interrupted'));
+        await expect(endpoint.createDashboardSubmission(data)).rejects.toThrow('interrupted');
+        const saved = endpoint.maybeAutoApprove.mock.calls[0][0];
+        await editStaged(saved.id, { city: 'Reviewer correction' }, saved);
+        const published = await endpoint.approveSubmission(saved.id, { email: 'reviewer@example.test' });
+        await db.stagedWarehouse.update({ where: { id: saved.id }, data: { submittedAt: new Date(0) } });
+        const receipt = await endpoint.createDashboardSubmission(data);
+        expect(toSubmissionResult(receipt)).toEqual(toSubmissionResult(saved));
+        expect((await stagedModel.findByStagedId(saved.id)).warehouseId).toBe(published.id);
+    });
+
+    test('auto-approval saves its receipt before a crash and a subsequent reopen', async () => {
+        const endpoint = new StagingService(stagedModel, service, { getAutoApprove: async () => true });
+        const data = form();
+        const decide = endpoint.maybeAutoApprove.bind(endpoint);
+        let promoted;
+        jest.spyOn(endpoint, 'maybeAutoApprove').mockImplementationOnce(async row => {
+            promoted = await decide(row);
+            throw new Error('interrupted after promotion');
+        });
+        await expect(endpoint.createDashboardSubmission(data)).rejects.toThrow('interrupted after promotion');
+        expect(promoted.reviewStatus).toBe('APPROVED');
+        await endpoint.reopenSubmission(promoted.id, { email: 'reviewer@example.test' });
+        await db.stagedWarehouse.update({ where: { id: promoted.id }, data: { submittedAt: new Date(0) } });
+        const retry = await endpoint.createDashboardSubmission(data);
+        expect(toSubmissionResult(retry)).toEqual(toSubmissionResult(promoted));
+        expect((await stagedModel.findByStagedId(promoted.id)).reviewStatus).toBe('PENDING');
+    });
+
+    test('a slow save returns a retryable conflict until the original approval finishes', async () => {
+        const entered = Promise.withResolvers();
+        const resume = Promise.withResolvers();
+        const endpoint = new StagingService(stagedModel, service, {
+            getAutoApprove: async () => { entered.resolve(); return resume.promise; },
+        });
+        const data = form();
+        const before = await db.warehouse.count();
+        const first = endpoint.createDashboardSubmission(data);
+        await entered.promise;
+        try {
+            await expect(endpoint.createDashboardSubmission(data))
+                .rejects.toMatchObject({ statusCode: 409, message: expect.stringContaining('still processing') });
+        } finally { resume.resolve(true); }
+        const receipt = toSubmissionResult(await first);
+        expect(receipt.autoApproved).toBe(true);
+        expect(toSubmissionResult(await endpoint.createDashboardSubmission(data))).toEqual(receipt);
+        expect(await db.warehouse.count()).toBe(before + 1);
+    });
+
+    test('a lost database acknowledgement after publication returns the committed warehouse ID', async () => {
+        const endpoint = new StagingService(stagedModel, service, { getAutoApprove: async () => true });
+        const promote = stagedModel.promote.bind(stagedModel);
+        let published;
+        jest.spyOn(stagedModel, 'promote').mockImplementationOnce(async (...args) => {
+            published = await promote(...args);
+            throw new Error('connection lost after commit');
+        });
+        const data = form();
+        const first = await endpoint.createDashboardSubmission(data);
+        expect(first).toMatchObject({ warehouseId: published.id, autoApproved: true });
+        expect(toSubmissionResult(await endpoint.createDashboardSubmission(data))).toEqual(toSubmissionResult(first));
+        expect(stagedModel.promote).toHaveBeenCalledTimes(1);
+    });
+
+    test('a stalled auto-approver cannot publish after a retry recovered a pending receipt', async () => {
+        const entered = Promise.withResolvers();
+        const resume = Promise.withResolvers();
+        const endpoint = new StagingService(stagedModel, service, {
+            getAutoApprove: async () => { entered.resolve(); return resume.promise; },
+        });
+        const data = form();
+        const before = await db.warehouse.count();
+        const decide = jest.spyOn(endpoint, 'maybeAutoApprove');
+        const first = endpoint.createDashboardSubmission(data);
+        await entered.promise;
+        const saved = decide.mock.calls[0][0];
+        let retry;
+        try {
+            await db.stagedWarehouse.update({ where: { id: saved.id }, data: { submittedAt: new Date(0) } });
+            retry = await endpoint.createDashboardSubmission(data);
+        } finally { resume.resolve(true); }
+        expect(toSubmissionResult(await first)).toEqual(toSubmissionResult(retry));
+        expect(retry.reviewStatus).toBe('PENDING');
+        expect((await stagedModel.findByStagedId(saved.id)).reviewStatus).toBe('PENDING');
+        expect(await db.warehouse.count()).toBe(before);
+    });
+
+    test('deletion waits for a save but a crashed writer cannot block permanent deletion forever', async () => {
+        const endpoint = new StagingService(stagedModel, service, { getAutoApprove: async () => false });
+        const data = form();
+        jest.spyOn(endpoint, 'maybeAutoApprove').mockRejectedValueOnce(new Error('interrupted'));
+        await expect(endpoint.createDashboardSubmission(data)).rejects.toThrow('interrupted');
+        const { id } = endpoint.maybeAutoApprove.mock.calls[0][0];
+        await expect(endpoint.deleteSubmission(id)).rejects.toMatchObject({ statusCode: 409 });
+        await db.stagedWarehouse.update({ where: { id }, data: { submittedAt: new Date(0) } });
+        await endpoint.deleteSubmission(id);
+        expect(await db.stagedWarehouse.findUnique({ where: { id } })).toBeNull();
+    });
+
+    test('a delete racing with approval cannot erase the new warehouse link or its receipt', async () => {
+        const endpoint = new StagingService(stagedModel, service, { getAutoApprove: async () => false });
+        const data = form();
+        const receipt = await endpoint.createDashboardSubmission(data);
+        const stale = await stagedModel.findByStagedId(receipt.id);
+        const published = await endpoint.approveSubmission(receipt.id, { email: 'reviewer@example.test' });
+        await expect(stagedModel.deleteStaged(stale)).rejects.toMatchObject({ statusCode: 409 });
+        expect((await endpoint.createDashboardSubmission(data)).replayed).toBe(true);
+        await endpoint.deleteSubmission(receipt.id);
+        expect(await stagedModel.findByStagedId(receipt.id)).toBeNull();
+        expect(await db.warehouse.count({ where: { id: published.id } })).toBe(1);
+    });
+
+    test('a crash after staging permits receipt recovery without another promotion attempt', async () => {
+        const endpoint = new StagingService(stagedModel, service, { getAutoApprove: async () => false });
+        const data = form();
+        jest.spyOn(endpoint, 'maybeAutoApprove').mockRejectedValueOnce(new Error('simulated interruption'));
+        await expect(endpoint.createDashboardSubmission(data)).rejects.toThrow('simulated interruption');
+        const saved = endpoint.maybeAutoApprove.mock.calls[0][0];
+        await db.stagedWarehouse.update({ where: { id: saved.id }, data: { submittedAt: new Date(0) } });
+        const replay = await endpoint.createDashboardSubmission(data);
+        expect(replay).toMatchObject({ id: saved.id, reviewStatus: 'PENDING', replayed: true });
+        expect(endpoint.maybeAutoApprove).toHaveBeenCalledTimes(1);
+    });
+});

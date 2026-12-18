@@ -174,13 +174,14 @@ class StagedWarehouseModel extends BaseModel {
 
     /**
      * Delete a staged row by its uuid id. Does not touch any promoted master Warehouse.
-     * @param {string} id
+     * @param {Object} row - The decision and form instance the caller observed.
      * @returns {Object} The deleted row
      */
-    async deleteStaged(id) {
+    async deleteStaged({ id, submittedAt, reviewStatus, warehouseId }) {
         try {
-            return await this.model.delete({ where: { id } });
+            return await this.model.delete({ where: { id, submittedAt, reviewStatus, warehouseId } });
         } catch (error) {
+            if (error.code === 'P2025') throw conflict('Submission changed. Refresh before deleting.');
             this.handleDatabaseError(error);
         }
     }
@@ -232,7 +233,7 @@ class StagedWarehouseModel extends BaseModel {
                         AND "reviewStatus"::text = ${row.reviewStatus}
                         AND "warehouseId" IS NOT DISTINCT FROM ${row.warehouseId ?? null}::integer
                         AND "reviewedBy" IS NOT DISTINCT FROM ${row.reviewedBy ?? null}::text
-                        AND "reviewedAt" IS NOT DISTINCT FROM ${row.reviewedAt ?? null}::timestamp
+                        AND "reviewedAt" IS NOT DISTINCT FROM (${row.reviewedAt ?? null}::timestamptz AT TIME ZONE 'UTC')
                     RETURNING *
                 ), removed AS (
                     DELETE FROM "Warehouse"

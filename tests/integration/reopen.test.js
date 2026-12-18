@@ -56,6 +56,20 @@ const current = async () => (await prisma.$queryRaw`SELECT * FROM "StagedWarehou
 const warehouses = () => prisma.$queryRaw`SELECT * FROM "Warehouse" ORDER BY id`;
 const audits = () => prisma.auditLog.findMany({ where: { action: 'REOPEN' } });
 
+test.each(['UTC', 'Asia/Kolkata'])('in %s a one millisecond change blocks reopen but the current snapshot succeeds', async zone => {
+  const row = await fixture();
+  await prisma.$transaction(async tx => {
+    await tx.$queryRaw`SELECT set_config('TimeZone', ${zone}, true)`;
+    const scoped = new StagedWarehouseModel(tx);
+    const stale = { ...row, reviewedAt: new Date(row.reviewedAt.getTime() - 1) };
+    await expect(scoped.reopen(stale, reviewer)).rejects.toMatchObject({ statusCode: 409 });
+    expect(await tx.$queryRaw`SELECT id FROM "Warehouse"`).toEqual([{ id: 123 }]);
+    await expect(scoped.reopen(row, reviewer)).resolves.toMatchObject({ reviewStatus: 'PENDING' });
+  });
+  expect(await warehouses()).toEqual([]);
+  expect(await audits()).toHaveLength(1);
+});
+
 test('approved reopen deletes the master and cascaded data, clears review fields, and records the actual deletion', async () => {
   const row = await fixture();
   expect(await model.reopen(row, reviewer)).toEqual({ id: 'fixture', reviewStatus: 'PENDING', warehouseId: null, reviewedBy: null, reviewedAt: null, rejectionReason: null });

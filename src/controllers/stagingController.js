@@ -4,6 +4,14 @@ const gupshupService = require('../services/gupshupService');
 const { changeMetadata } = require('../utils/auditDiff');
 const { toSubmissionResult } = require('../utils/submissionResult');
 
+// Reviewers can inspect the original form and review history. The content
+// fingerprint and ownership of an in-flight save are internal to the API.
+function reviewResponse(row) {
+    if (!row?.reviewMeta?.submission) return row;
+    const { submission, ...reviewMeta } = row.reviewMeta;
+    return { ...row, reviewMeta };
+}
+
 /**
  * StagingController — admin-facing review API for the validation layer.
  * List / view / edit / approve / reject staged warehouse submissions.
@@ -126,7 +134,7 @@ class StagingController extends BaseController {
         try {
             const submission = await this.stagingService.getSubmission(req.params.id);
             req.audit('READ', 'staged_warehouse', req.params.id, `Viewed staged warehouse ${req.params.id}`);
-            this.sendSuccess(res, submission);
+            this.sendSuccess(res, reviewResponse(submission));
         } catch (error) {
             this.handleServiceError(res, error, next);
         }
@@ -147,7 +155,7 @@ class StagingController extends BaseController {
                 changeMetadata(changes)
             );
 
-            this.sendSuccess(res, submission);
+            this.sendSuccess(res, reviewResponse(submission));
         } catch (error) {
             this.handleServiceError(res, error, next);
         }
@@ -192,7 +200,7 @@ class StagingController extends BaseController {
                 row: submission,
             });
 
-            this.sendSuccess(res, { ...submission, notification });
+            this.sendSuccess(res, { ...reviewResponse(submission), notification });
         } catch (error) {
             this.handleServiceError(res, error, next);
         }
@@ -203,7 +211,7 @@ class StagingController extends BaseController {
         try {
             const reviewer = { email: req.user.email, name: req.user.name, ip: req.ip };
             const submission = await this.stagingService.reopenSubmission(req.params.id, reviewer);
-            this.sendSuccess(res, submission);
+            this.sendSuccess(res, reviewResponse(submission));
         } catch (error) {
             this.handleServiceError(res, error, next);
         }

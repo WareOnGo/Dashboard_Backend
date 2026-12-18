@@ -17,6 +17,12 @@ async function atomicPromotion(prisma, id, warehouse, warehouseData, reviewer, a
     const data = { ...warehouse, status_updated_at: new Date() };
     const columns = fields('Warehouse', data, ['id']);
     const extra = fields('WarehouseData', warehouseData, ['id', 'warehouseId', 'geog', 'embedding']);
+    // A crash after publication must not leave a pending receipt. Only the
+    // creator's automatic decision can change the original submission result.
+    const receiptUpdate = reviewer.processingId ? `,
+          "reviewMeta"=jsonb_set(s."reviewMeta" #- '{submission,processingId}', '{submission,receipt}',
+              (s."reviewMeta" #> '{submission,receipt}') ||
+              jsonb_build_object('warehouseId',m.id,'reviewStatus','APPROVED','autoApproved',true))` : '';
     // Lock the pending submission, insert both records and update staging ONCE.
     // A failed link or queue trigger rolls back every insert in this statement.
     // Approval is prepared before this statement. Recheck the complete source
@@ -40,7 +46,7 @@ async function atomicPromotion(prisma, id, warehouse, warehouseData, reviewer, a
         FROM master m CROSS JOIN jsonb_populate_record(NULL::"WarehouseData",$3::jsonb) p RETURNING *
       ), linked AS (
         UPDATE "StagedWarehouse" s SET "reviewStatus"='APPROVED',"warehouseId"=m.id,
-          "reviewedBy"=$4,"reviewedAt"=$5::timestamp,"rejectionReason"=NULL
+          "reviewedBy"=$4,"reviewedAt"=($5::timestamptz AT TIME ZONE 'UTC'),"rejectionReason"=NULL${receiptUpdate}
         FROM master m,claim c WHERE s.id=c.id AND EXISTS(SELECT 1 FROM details) RETURNING s.id
       ) SELECT (SELECT jsonb_object_agg(key,value) FROM jsonb_each(to_jsonb(m)) WHERE key=ANY($6::text[]))
           ||jsonb_build_object('WarehouseData',

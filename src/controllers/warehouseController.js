@@ -189,11 +189,12 @@ class WarehouseController extends BaseController {
             // staged (PENDING) for admin review/approval instead of going straight to
             // master. Strict createWarehouseSchema validation still runs upstream.
             const staged = await this.stagingService.createDashboardSubmission({
+                idempotencyKey: req.headers?.['idempotency-key'],
                 submission: req.body,
                 user: req.user,
             });
 
-            req.audit('CREATE', 'staged_warehouse', staged.id, `Staged dashboard warehouse in ${req.body.city}, ${req.body.state}`, {
+            if (!staged.replayed) req.audit('CREATE', 'staged_warehouse', staged.id, `Staged dashboard warehouse in ${req.body.city}, ${req.body.state}`, {
                 source: 'DASHBOARD',
                 reviewStatus: staged.reviewStatus,
                 // Recorded here because it is otherwise unrecoverable: nothing writes a
@@ -233,13 +234,14 @@ class WarehouseController extends BaseController {
             // The strict createWarehouseSchema validation still runs upstream (route
             // middleware), so the Scout frontend keeps its field-level error UX.
             const staged = await this.stagingService.createScoutSubmission({
+                idempotencyKey: req.headers?.['idempotency-key'],
                 submission: req.body,
                 scout,
             });
 
             // Audit log captures scout details
             req.user = { id: scout.id, email: scout.email, name: scout.name };
-            req.audit('CREATE', 'staged_warehouse', staged.id, `Staged scout warehouse in ${req.body.city}, ${req.body.state}`, {
+            if (!staged.replayed) req.audit('CREATE', 'staged_warehouse', staged.id, `Staged scout warehouse in ${req.body.city}, ${req.body.state}`, {
                 source: 'SCOUT', // matches the staged row's `source` value (not 'SCOUT_FORM')
                 scoutId: scout.id,
                 scoutEmpid: scout.empid,

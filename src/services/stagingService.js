@@ -1,4 +1,5 @@
 // src/services/stagingService.js
+const { submissionRequest, replaySubmission, createOnce, settlePending, isProcessing } = require('../models/submissionReceipt');
 const BaseService = require('./baseService');
 const WarehouseValidator = require('../validators/warehouseValidator');
 const { geocodeUrl } = require('../utils/googleMaps');
@@ -114,24 +115,38 @@ class StagingService extends BaseService {
      * @param {Object} params.scout - req.scout { id, empid, name, email, status }
      * @returns {Object} Created staged row
      */
-    async createScoutSubmission({ submission, scout }) {
+    async createScoutSubmission({ submission, scout, idempotencyKey }) {
+        const request = submissionRequest(idempotencyKey, 'SCOUT', scout, submission);
         if (submission.scoutVoiceNotes?.length) {
+            if (request) {
+                const replay = await replaySubmission(this.stagedWarehouseModel.prisma, request);
+                if (replay) return replay;
+            }
             if (!this.voiceNoteService) throw require('../utils/voiceNotes').fail('Voice uploads are unavailable.', 503);
-            return this.voiceNoteService.withAttachments(submission.scoutVoiceNotes, scout, canonical =>
-                this.saveScoutSubmission({ submission: { ...submission, scoutVoiceNotes: canonical }, scout }), submission);
+            const result = await this.voiceNoteService.withAttachments(submission.scoutVoiceNotes, scout, canonical =>
+                this.saveScoutSubmission({ submission: { ...submission, scoutVoiceNotes: canonical }, scout, request }), submission);
+            if (!request || !result.replayed) return result;
+
+            // A competing request can commit between the preflight lookup
+            // and the voice claim. A matching recording alone proves neither
+            // the form identity nor that its original receipt has settled.
+            if (result.id === request.id) {
+                const replay = await replaySubmission(this.stagedWarehouseModel.prisma, request);
+                if (replay) return replay;
+            }
+            throw conflict('A voice note has already been submitted.');
         }
-        return this.saveScoutSubmission({ submission, scout });
+        return this.saveScoutSubmission({ submission, scout, request });
     }
 
-    async saveScoutSubmission({ submission, scout }) {
+    async saveScoutSubmission({ submission, scout, request }) {
         return this.executeOperation(async () => {
             const staged = this.toStagedRow(submission, {
                 source: 'SCOUT',
                 submittedBy: scout.email || scout.name,
                 lastEditedBy: editorIdentity(scout),
             });
-            const created = await this.stagedWarehouseModel.create(staged);
-            return this.maybeAutoApprove(created);
+            return this.saveFormSubmission(staged, request);
         });
     }
 
@@ -147,7 +162,8 @@ class StagingService extends BaseService {
      * @param {Object} params.user - req.user { id, email, name, ... }
      * @returns {Object} Created staged row
      */
-    async createDashboardSubmission({ submission, user }) {
+    async createDashboardSubmission({ submission, user, idempotencyKey }) {
+        const request = submissionRequest(idempotencyKey, 'DASHBOARD', user, submission);
         require('../utils/voiceNotes').retainVoiceNotes(submission);
         return this.executeOperation(async () => {
             const staged = this.toStagedRow(submission, {
@@ -155,9 +171,13 @@ class StagingService extends BaseService {
                 submittedBy: user.email,
                 lastEditedBy: editorIdentity(user),
             });
-            const created = await this.stagedWarehouseModel.create(staged);
-            return this.maybeAutoApprove(created);
+            return this.saveFormSubmission(staged, request);
         });
+    }
+
+    async saveFormSubmission(staged, request) {
+        if (!request) return this.maybeAutoApprove(await this.stagedWarehouseModel.create(staged));
+        return createOnce(this.stagedWarehouseModel.prisma, request, staged, row => this.maybeAutoApprove(row));
     }
 
     /**
@@ -308,6 +328,16 @@ class StagingService extends BaseService {
         });
     }
 
+    // A human edit or reopen must not be followed by a delayed automatic
+    // approval of the newly pending row.
+    async stopAutoApproval(row) {
+        const saved = row.reviewMeta?.submission;
+        if (saved?.processingId) {
+            await settlePending(this.stagedWarehouseModel.prisma,
+                { id: row.id, requestHash: saved.requestHash }, saved.processingId);
+        }
+    }
+
     /**
      * Apply reviewer edits to a staged submission. The row stays PENDING.
      * Returns the updated row plus a field-level diff for audit logging.
@@ -341,6 +371,7 @@ class StagingService extends BaseService {
                 return { submission: row, changes: [] };
             }
 
+            await this.stopAutoApproval(row);
             const lastEditedBy = editorIdentity(user);
             if (lastEditedBy) mapped.lastEditedBy = lastEditedBy;
             const updated = formGuard
@@ -366,6 +397,11 @@ class StagingService extends BaseService {
             if (!row) throw notFound(id);
             if (!REVIEWABLE.has(row.reviewStatus)) {
                 throw conflict('Submission is not in a reviewable state (already approved or rejected).');
+            }
+            // Recovery or a reviewer can close a stalled creation before this
+            // read. The xmin check in promote protects the interval after it.
+            if (reviewer.processingId && row.reviewMeta?.submission?.processingId !== reviewer.processingId) {
+                throw conflict('Automatic approval no longer owns this submission.');
             }
             if (!/^\d+$/.test(row.__editVersion || '')) throw new Error('Submission revision unavailable');
 
@@ -422,7 +458,8 @@ class StagingService extends BaseService {
         return this.executeOperation(async () => {
             const row = await this.stagedWarehouseModel.findByStagedId(id);
             if (!row) throw notFound(id);
-            await this.stagedWarehouseModel.deleteStaged(id);
+            if (isProcessing(row)) throw conflict('This submission is still saving. Retry deletion shortly.');
+            await this.stagedWarehouseModel.deleteStaged(row);
             return { id, previousStatus: row.reviewStatus, warehouseId: row.warehouseId };
         });
     }
@@ -437,6 +474,7 @@ class StagingService extends BaseService {
         return this.executeOperation(async () => {
             const row = await this.stagedWarehouseModel.findByStagedId(id);
             if (!row) throw notFound(id);
+            if (!REVIEWABLE.has(row.reviewStatus)) await this.stopAutoApproval(row);
             return this.stagedWarehouseModel.reopen(row, reviewer);
         });
     }
@@ -469,16 +507,15 @@ class StagingService extends BaseService {
 
         let warehouse;
         try {
-            warehouse = await this.approveSubmission(staged.id, AUTO_APPROVE_REVIEWER);
+            const processingId = staged.reviewMeta?.submission?.processingId;
+            const reviewer = processingId ? { ...AUTO_APPROVE_REVIEWER, processingId } : AUTO_APPROVE_REVIEWER;
+            warehouse = await this.approveSubmission(staged.id, reviewer);
         } catch (error) {
-            // Leave the row for manual review if it can't be auto-approved. This covers
-            // strict-validation failures (partial ingest payloads) and promotion failures
-            // alike. Re-read because a concurrent reviewer or a connection loss after
-            // the atomic commit can leave the row APPROVED despite this request's error.
-            // Cold path, so the extra query costs nothing on the hot one — and it falls
-            // back to the in-memory row, since the read can fail for the same reason the
-            // promotion did.
-            console.error(`maybeAutoApprove: could not promote ${staged.id}, leaving unpromoted:`, error.message);
+            console.error(`maybeAutoApprove: could not confirm promotion of ${staged.id}:`, error.message);
+            // Keyed requests resolve uncertain commits from the atomic receipt.
+            // Returning a later human decision would make it look automatic.
+            if (staged.reviewMeta?.submission?.processingId) return staged;
+            // Legacy callers still need the current row on a lost acknowledgement.
             const current = await this.stagedWarehouseModel.findByStagedId(staged.id).catch(() => null);
             return current || staged;
         }

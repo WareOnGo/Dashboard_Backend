@@ -138,7 +138,7 @@ test('retrying a lost submission response returns the existing staged row', asyn
     const row = { id: crypto.randomUUID(), scoutVoiceNotes: [{ id: asset.id }] };
     prisma.stagedWarehouse.findFirst.mockResolvedValue(row);
     const save = jest.fn();
-    await expect(service.withAttachments([{ id: asset.id }], scout, save)).resolves.toEqual(row);
+    await expect(service.withAttachments([{ id: asset.id }], scout, save)).resolves.toEqual({ ...row, replayed: true });
     expect(save).not.toHaveBeenCalled();
 });
 test('playback requires the note to belong to the requested record', async () => {

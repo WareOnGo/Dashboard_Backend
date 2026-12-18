@@ -76,6 +76,9 @@ class ErrorHandler {
         if (error.name === 'AvailabilityConflictError') {
             return ErrorHandler.handleStatusError(error, req, res, 409, 'AVAILABILITY_CONFLICT');
         }
+        if (error.name === 'SubmissionError') {
+            return ErrorHandler.handleStatusError(error, req, res, error.statusCode, 'SUBMISSION_ERROR');
+        }
         if (error.name === 'FormConflictError') {
             return ErrorHandler.handleStatusError(error, req, res, 409, 'FORM_FIELDS_CHANGED');
         }

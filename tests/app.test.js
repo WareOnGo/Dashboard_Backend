@@ -52,3 +52,12 @@ test('production CORS supports an allowed DELETE preflight', async () => {
   expect(response.headers['access-control-allow-origin']).toBe('http://localhost:3000');
   expect(response.headers['access-control-allow-methods']).toContain('DELETE');
 });
+
+test.each(['/api/warehouses', '/api/warehouses/scout'])('a browser can send an Idempotency-Key to %s', async path => {
+  const response = await request(app).options(path)
+    .set('Origin', 'http://localhost:5173')
+    .set('Access-Control-Request-Method', 'POST')
+    .set('Access-Control-Request-Headers', 'content-type,idempotency-key').expect(200);
+  expect(response.headers['access-control-allow-origin']).toBe('http://localhost:5173');
+  expect(response.headers['access-control-allow-headers'].toLowerCase().split(/, */)).toContain('idempotency-key');
+});

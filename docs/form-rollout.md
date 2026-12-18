@@ -8,6 +8,21 @@ Release the backend with both updated frontends. Older clients cannot submit inc
 
 Tests cover rejected incomplete new submissions, preserved legacy edits, international contact numbers, unit display and saving while Maps is unavailable.
 
+## Retrying a warehouse creation
+
+Deploy the API first, then both clients. No new table, migration or backfill is needed. The API derives the existing `StagedWarehouse.id` from the authenticated submitter, form source and random `Idempotency-Key` header. The primary key admits one insert. The original pending receipt, a fingerprint of the validated payload and a temporary processing ID are saved in `reviewMeta.submission` with the form. The review endpoints omit those internal fields. Other review metadata and the original `rawPayload` stay intact.
+
+- After an uncertain result, retry the unchanged form. Keep the Dashboard editor open or restore the same Scout draft in the same browser. Closing the Dashboard editor, clearing browser storage or starting another form can generate a new key. A new key deliberately allows a second submission with identical details. A voice recording already attached to another form cannot be reused.
+- Only the first writer attempts automatic approval. Publication and the approved receipt commit in the same database statement. A replay returns the original HTTP 201 receipt. For the current decision, look up the submission in the review queue. Edits, rejection, manual approval and reopening preserve the original receipt.
+- A changed retry returns HTTP 409. Check the original submission before starting another form. If the first save is still processing, a retry waits up to two seconds before returning 409. Retry the same form shortly. After a one-minute interruption a retry can finalize a pending receipt for manual review. A delayed worker cannot then publish that submission automatically.
+- Permanent deletion removes the only retry history. Deletion during an active save or a conflicting approval returns 409. After deletion, another attempt can create a duplicate even if the original master warehouse still exists. Keep staging rows for as long as a retry is possible. Use rejection for a review decision.
+
+### Release checks
+
+1. Check that the deployed API and proxy accept the `Idempotency-Key` header on both create routes, including browser preflight. Older clients and proxies that drop the header leave requests without retry protection. Partner ingestion and warehouse edits use their existing contracts.
+2. In a disposable environment, discard a successful response and retry from each client with automatic approval both on and off. Expect identical receipt IDs, one staging row, a single create audit entry for a normally completed request, and zero or one new master warehouse according to the setting.
+3. Run `npm run test:integration -- pptForm.test.js reopen.test.js promote.test.js` against disposable `warehouse_qa` databases with PostgreSQL set to UTC and Asia/Kolkata. Run Scout Playwright and Dashboard's `e2e/form.e2e.mjs` against the same backend version.
+
 ## BTS requirements
 
 When Warehouse Type is BTS, Rate per sq ft, Compliances, Clear Height, Plinth Height, Number of Docks, Canopy Type, Flooring Type, Floor Strength, Ventilation Type, Power, Washroom Count, Fire NOC Available and Fire Safety Measures are optional. They stay visible, can be cleared intentionally, and still validate supplied values. Switching types never erases answers.

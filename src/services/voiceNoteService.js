@@ -202,7 +202,10 @@ class VoiceNoteService {
                     ...value, scoutVoiceNotes: (value.scoutVoiceNotes || []).map(note => ({ id: note.id })),
                 }));
                 if (ids === claimed.map(asset => asset.id).sort().join(',') &&
-                    (!submission || isDeepStrictEqual(comparable(submission), comparable(refs.staged.rawPayload || {})))) return refs.staged;
+                    (!submission || isDeepStrictEqual(comparable(submission), comparable(refs.staged.rawPayload || {})))) {
+                    const original = refs.staged.reviewMeta?.submission?.receipt || refs.staged;
+                    return { ...original, replayed: true };
+                }
                 throw fail('A voice note has already been submitted.', 409);
             }
             for (const asset of claimed.slice(1)) {

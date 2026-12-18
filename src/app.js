@@ -65,6 +65,7 @@ const corsOptions = {
         'Content-Type', 
         'Authorization', 
         'X-Requested-With',
+        'Idempotency-Key',
         'Accept',
         'Origin'
     ],
