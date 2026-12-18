@@ -4,25 +4,36 @@ const { hash, fail } = require('./common');
 const { exclusion } = require('./eligibility');
 const insensitiveExact = require('../utils/insensitiveExact');
 const warehouseReviewRevision = require('../utils/warehouseReviewRevision');
-const { stages, effectiveStage, stageSql, senderSql, manualSenderSql, idSetSql } = require('./queueFilters');
-const { eligibleSnapshot } = require('./repository');
+const { stages, eligibleSnapshot, effectiveStage, stageSql, senderSql, manualSenderSql, idSetSql } = require('./queueFilters');
 const { MODEL } = require('./modelConfig');
+const eligibilityFields = { id: true, warehouseType: true, isBroker: true, warehouseOwnerType: true };
 const operationId = value => { const h = hash(value); return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`; };
 const blankSummary = () => ({ sent: [], already_in_review: [], already_reviewed: [], not_peb: [], broker: [], not_found: [] });
+// Preserve PostgreSQL's full timestamp precision. JavaScript dates alone cannot
+// distinguish two review stamps recorded within the same millisecond.
+const stampVersion = Prisma.sql`md5(jsonb_build_array(extract(epoch FROM "reviewedAt"),actor)::text)`;
 class QaOperations {
   constructor(service) { this.service = service; }
   native() {
     if (this.service.handoffMode !== 'field-review') fail(503, 'QA_NATIVE_REQUIRED', 'This action requires the warehouse review database.');
   }
-  async options() {
+  async options(accessWhere = {}) {
     this.native();
     return this.service.source.read(async db => {
+      // A batch may contain several uploaders. Only suggest its sender when at
+      // least one warehouse in the batch is visible to this reviewer.
+      const owner = accessWhere.uploadedBy;
+      const ownedIds = owner
+        ? Prisma.sql`SELECT id FROM "Warehouse" WHERE "uploadedBy" ILIKE ${owner.equals}`
+        : null;
       const [people, sources, senders] = await Promise.all([
-        db.verifiedNumber.findMany({ where: { is_active: true }, select: { id: true, name: true, email: true } }),
-        db.warehouse.findMany({ select: { uploadedBy: true, city: true, micromarket: true }, distinct: ['uploadedBy', 'city', 'micromarket'] }),
+        db.verifiedNumber.findMany({ where: { is_active: true, ...(owner ? { email: owner } : {}) }, select: { name: true, email: true } }),
+        db.warehouse.findMany({ where: accessWhere, select: { uploadedBy: true, city: true, micromarket: true }, distinct: ['uploadedBy', 'city', 'micromarket'] }),
         db.$queryRaw`SELECT DISTINCT ON (email) email,name FROM (
           SELECT lower(btrim(actor->>'email')) AS email,actor->>'name' AS name,"createdAt",id FROM "WarehouseQaRun"
+          ${ownedIds ? Prisma.sql`WHERE id IN (SELECT "runId" FROM "WarehouseQaItem" WHERE "warehouseId" IN (${ownedIds}))` : Prisma.empty}
           UNION ALL SELECT lower(btrim("createdBy")),NULL::text,"createdAt",id FROM "WarehouseFieldReview"
+          ${ownedIds ? Prisma.sql`WHERE "warehouseId" IN (${ownedIds})` : Prisma.empty}
         ) senders WHERE coalesce(email,'')<>'' ORDER BY email,"createdAt" DESC,id DESC`
       ]);
       const peopleByEmail = new Map(people.filter(p => p.email).map(p => [p.email.toLowerCase(), p]));
@@ -38,10 +49,10 @@ class QaOperations {
         }))] };
     });
   }
-  async counts(filters) {
+  async counts(filters, accessWhere = {}) {
     this.native();
     const base = { ...filters, reviewStage: undefined };
-    const ids = await this.service.source.matchingIds(base);
+    const ids = await this.service.source.matchingIds(base, { accessWhere });
     if (!ids.length) return Object.fromEntries(stages.map(stage => [stage, 0]));
     const db = this.service.repository.db;
     // Bind the inventory as one value and aggregate in PostgreSQL. This avoids
@@ -71,14 +82,16 @@ class QaOperations {
     const summary = blankSummary();
     if (ids.length) {
       const [rows, seen] = await Promise.all([
-        this.service.source.load(ids, 'BACKFILL', { allowMissing: true }),
+        // Avoid constructing and hashing thousands of complete QA snapshots
+        // for a count. Admission reloads current evidence in batches of 100.
+        this.service.source.read(db => db.warehouse.findMany({ where: { id: { in: ids } }, select: eligibilityFields })),
         this.service.repository.db.$queryRaw(Prisma.sql`SELECT DISTINCT "warehouseId" FROM "WarehouseQaItem" WHERE "warehouseId" IN (${Prisma.join(ids)}) AND status<>'SKIPPED'`)
       ]);
       const active = await this.service.repository.activeItems(ids, require('./execution').executionHash, { nativeHandoff: true });
       const pending = new Set(active.map(r => r.warehouseId)), reviewed = new Set(seen.map(r => r.warehouseId));
-      const found = new Map(rows.map(r => [r.warehouse_id, r]));
+      const found = new Map(rows.map(fields => [fields.id, exclusion({ fields })]));
       for (const id of ids) {
-        const reason = found.has(id) ? exclusion(found.get(id)) : null;
+        const reason = found.get(id);
         const key = !found.has(id) ? 'not_found' : reason === 'SKIPPED_BROKER' ? 'broker' : reason ? 'not_peb' : pending.has(id) ? 'already_in_review' : reviewed.has(id) ? 'already_reviewed' : 'sent';
         summary[key].push(id);
       }
@@ -125,13 +138,14 @@ class QaOperations {
     // when they have permission to view every warehouse.
     return this.service.source.read(async db => {
       const where = { id: { in: ids }, ...(!user.isAdmin ? { uploadedBy: insensitiveExact(user.email || '') } : {}) };
-      const warehouses = await db.warehouse.findMany({ where, select: { id: true, warehouseType: true, isBroker: true, warehouseOwnerType: true } });
+      const warehouses = await db.warehouse.findMany({ where, select: eligibilityFields });
       if (!warehouses.length) return [];
       const permitted = warehouses.map(w => w.id);
       const [items, stamps] = await Promise.all([
         db.$queryRaw(Prisma.sql`SELECT DISTINCT ON ("warehouseId") "warehouseId","runId",status,result FROM "WarehouseQaItem"
-          WHERE "warehouseId" IN (${Prisma.join(permitted)}) ORDER BY "warehouseId","createdAt" DESC,"runId" DESC`),
-        db.$queryRaw(Prisma.sql`SELECT "warehouseId" AS id,actor,"reviewedAt" FROM "WarehouseReviewStamp"
+          WHERE "warehouseId" IN (${Prisma.join(permitted)}) AND ${eligibleSnapshot()}
+          ORDER BY "warehouseId","createdAt" DESC,"runId" DESC`),
+        db.$queryRaw(Prisma.sql`SELECT "warehouseId" AS id,actor,"reviewedAt",${stampVersion} AS version FROM "WarehouseReviewStamp"
           WHERE "warehouseId" IN (${Prisma.join(permitted)}) AND "invalidatedAt" IS NULL`)
       ]);
       const itemsById = new Map(items.map(item => [item.warehouseId, item]));
@@ -146,7 +160,8 @@ class QaOperations {
             : row.bulk_approval?.at || ['ASSIGNED', 'ASSIGNED_LOCAL', 'DISMISSED'].includes(row.stage));
         const visible = row && (user.isAdmin || adjudicated);
         return { warehouse_id: w.id, ...(user.isAdmin ? { exclusion: exclusion({ fields: w }) } : {}),
-          reviewed: stamp?.reviewedAt ? { by: stamp.actor.name || stamp.actor.email, at: stamp.reviewedAt } : null,
+          reviewed: stamp?.reviewedAt ? { by: stamp.actor.name || stamp.actor.email, at: stamp.reviewedAt,
+            ...(user.isAdmin ? { version: stamp.version } : {}) } : null,
           ...(visible ? { review: { run_id: item.runId, stage: effectiveStage(row), flag_count: row.candidates.length,
             approved: row.candidates.filter(c => c.decision === 'APPROVED').length, rejected: row.candidates.filter(c => c.decision === 'REJECTED').length } } : {}),
           ...(user.isAdmin && item ? { pending: ['QUEUED', 'RUNNING'].includes(item.status), run_id: item.runId } : {}) };
@@ -158,17 +173,46 @@ class QaOperations {
     return this.service.repository.transaction(async repo => {
       const [warehouse] = await repo.db.$queryRaw`SELECT id FROM "Warehouse" WHERE id=${id} FOR UPDATE`;
       if (!warehouse) fail(404, 'QA_WAREHOUSE_NOT_FOUND', 'Warehouse not found.');
-      await repo.db.$queryRaw`SELECT id FROM "WarehouseData" WHERE "warehouseId"=${id} FOR SHARE`;
+      // A nested edit already owns this row and its trigger needs our parent
+      // lock. Fail fast on contention instead of creating a circular wait.
+      try {
+        await repo.db.$queryRaw`SELECT id FROM "WarehouseData" WHERE "warehouseId"=${id} FOR SHARE NOWAIT`;
+      } catch (error) {
+        if (error.meta?.code !== '55P03') throw error;
+        fail(409, 'QA_SOURCE_CHANGED', 'This warehouse is being edited. Refresh before marking Reviewed.');
+      }
       const current = await repo.db.warehouse.findUnique({ where: { id }, include: { WarehouseData: true } });
       const revision = warehouseReviewRevision(current);
       if (revision !== body.expected_revision) fail(409, 'QA_SOURCE_CHANGED', 'The warehouse changed. Refresh and check its details before marking Reviewed.');
       const actor = require('./service').actorFor(user);
       const [stamp] = await repo.db.$queryRaw`INSERT INTO "WarehouseReviewStamp" ("warehouseId",actor,"reviewedAt","invalidatedAt")
         VALUES (${id},${JSON.stringify(actor)}::jsonb,now(),NULL) ON CONFLICT ("warehouseId") DO UPDATE
-        SET actor=excluded.actor,"reviewedAt"=excluded."reviewedAt","invalidatedAt"=NULL RETURNING *`;
+        SET actor=excluded.actor,"reviewedAt"=excluded."reviewedAt","invalidatedAt"=NULL RETURNING *,${stampVersion} AS version`;
       await repo.db.$executeRaw`INSERT INTO "WarehouseReviewStampEvent" (id,"warehouseId",actor,revision,"reviewedAt")
         VALUES (${randomUUID()},${id},${JSON.stringify(actor)}::jsonb,${revision},${stamp.reviewedAt})`;
-      return { by: actor.name, at: stamp.reviewedAt };
+      return { by: actor.name, at: stamp.reviewedAt, version: stamp.version };
+    });
+  }
+  async clearStamp(id, body, user) {
+    this.native();
+    return this.service.repository.transaction(async repo => {
+      // Use the same parent lock as stamping and edit invalidation. A stale tab
+      // must never clear a review recorded by someone else in the meantime.
+      const [warehouse] = await repo.db.$queryRaw`SELECT id FROM "Warehouse" WHERE id=${id} FOR UPDATE`;
+      if (!warehouse) fail(404, 'QA_WAREHOUSE_NOT_FOUND', 'Warehouse not found.');
+      const [stamp] = await repo.db.$queryRaw`SELECT actor,"reviewedAt",${stampVersion} AS version
+        FROM "WarehouseReviewStamp" WHERE "warehouseId"=${id} AND "invalidatedAt" IS NULL FOR UPDATE`;
+      if (!stamp) return { reviewed: null };
+      if (stamp.version !== body.expected_version)
+        fail(409, 'QA_REVIEW_CHANGED', 'Review status changed. Refresh before marking Not reviewed.');
+      await repo.db.$executeRaw`UPDATE "WarehouseReviewStamp" SET "invalidatedAt"=now() WHERE "warehouseId"=${id}`;
+      const actor = require('./service').actorFor(user);
+      await repo.db.auditLog.create({ data: {
+        action: 'REVIEW_STAMP_CLEARED', entity: 'WarehouseReviewStamp', entityId: String(id),
+        userEmail: actor.email, userName: actor.name,
+        metadata: { previousReviewer: stamp.actor, reviewedAt: stamp.reviewedAt.toISOString(), version: stamp.version },
+      } });
+      return { reviewed: null };
     });
   }
   async resolve(body, user) {

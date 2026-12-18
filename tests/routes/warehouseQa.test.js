@@ -183,14 +183,60 @@ test('cron monitoring and bounded draining need the service token and never gran
 
 const { QaOperations } = require('../../src/warehouseQa/operations');
 test.each([
+  ['/options', 'options', {}], ['/stage-counts', 'counts', {}], ['/warehouse-summaries?ids=1', 'summaries', []],
+])('review read %s permits reviewers and admins, and immediately rejects employee or revoked access', async (path, method, result) => {
+  const operation = jest.spyOn(QaOperations.prototype, method).mockResolvedValue(result);
+  try {
+    await request(app).get(root + path).expect(401);
+    await auth(request(app).get(root + path)).expect(200);
+    prisma.verifiedNumber.findFirst.mockResolvedValue(active({ adminAccess: false, reviewerAccess: true }));
+    await auth(request(app).get(root + path)).expect(200);
+    prisma.verifiedNumber.findFirst.mockResolvedValue(active({ adminAccess: false, reviewerAccess: true, dashboardAccess: false }));
+    await auth(request(app).get(root + path)).expect(403);
+    prisma.verifiedNumber.findFirst.mockResolvedValue(active({ adminAccess: false, reviewerAccess: false }));
+    await auth(request(app).get(root + path)).expect(403);
+    expect(operation).toHaveBeenCalledTimes(2);
+  } finally { operation.mockRestore(); }
+});
+test('reviewer filter metadata uses the authenticated warehouse scope even when the query names another uploader', async () => {
+  const options = jest.spyOn(QaOperations.prototype, 'options').mockResolvedValue({});
+  const counts = jest.spyOn(QaOperations.prototype, 'counts').mockResolvedValue({});
+  try {
+    prisma.verifiedNumber.findFirst.mockResolvedValue(active({ adminAccess: false, reviewerAccess: true, viewAllWarehouseEntries: false }));
+    const scope = { uploadedBy: { equals: 'user@wareongo.com', mode: 'insensitive' } };
+    await auth(request(app).get(root + '/options')).expect(200);
+    await auth(request(app).get(root + '/stage-counts')).query({ enteredBy: 'other@example.com' }).expect(200);
+    expect(options).toHaveBeenCalledWith(scope);
+    expect(counts).toHaveBeenCalledWith({ enteredBy: 'other@example.com' }, scope);
+  } finally {
+    options.mockRestore();
+    counts.mockRestore();
+  }
+});
+test.each([
   ['/bulk/preview', {}], ['/bulk/send', { request_id: randomUUID(), preview_id: randomUUID(), confirmed_count: 1 }],
   ['/bulk/resolve', { request_id: randomUUID(), action: 'approve', note: 'Checked.', items: [{ run_id: 'run', warehouse_id: 1, expected_version: 0 }] }],
   ['/warehouses/1/reviewed', { expected_revision: 'a'.repeat(32) }],
+  ['/warehouses/1/reviewed/clear', { expected_version: 'a'.repeat(32) }],
   ['/import-ids', { filename: 'ids.csv', content: Buffer.from('WH ID\n1').toString('base64') }]
 ])('new action %s rejects unauthenticated and non-admin callers', async (path, body) => {
   await request(app).post(root + path).send(body).expect(401);
   prisma.verifiedNumber.findFirst.mockResolvedValue(active({ adminAccess: false, reviewerAccess: true }));
   await auth(request(app).post(root + path)).send(body).expect(403);
+});
+test('clearing Reviewed requires a current stamp version and rejects forged actor details', async () => {
+  const clear = jest.spyOn(QaOperations.prototype, 'clearStamp').mockResolvedValue({ reviewed: null });
+  const path = root + '/warehouses/1/reviewed/clear';
+  try {
+    const response = await auth(request(app).post(path)).send({ expected_version: 'a'.repeat(32) }).expect(200);
+    expect(response.body.data).toEqual({ reviewed: null });
+    expect(clear).toHaveBeenCalledWith(1, { expected_version: 'a'.repeat(32) }, expect.objectContaining({ isAdmin: true }));
+    for (const body of [{}, { expected_version: 'invalid' }, { expected_version: 'a'.repeat(32), actor: 'forged' }])
+      await auth(request(app).post(path)).send(body).expect(400);
+    await request(app).post(path).set('X-AI-QA-Token', 'fixture-cron-secret-with-at-least-32-characters')
+      .send({ expected_version: 'a'.repeat(32) }).expect(401);
+    expect(clear).toHaveBeenCalledTimes(1);
+  } finally { clear.mockRestore(); }
 });
 test('preview accepts dashboard numeric filters but rejects forged identity and unsafe date ranges', async () => {
   const preview = jest.spyOn(QaOperations.prototype, 'preview').mockResolvedValue({ count: 1 });

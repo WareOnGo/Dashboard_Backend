@@ -1,36 +1,46 @@
 # AI review queue quick fixes — 10 December 2026
 
-The follow-up [adversarial review](ai-review-adversarial-review.md) records five
-reproduced issues, their fixes, and the final verification of this branch.
+The [adversarial review](ai-review-adversarial-review.md) records reproduced
+issues, their fixes and verification of this branch.
 
 Implements the 9 December PRD, “AI review queue: quick fixes,” on the
 `codex/ai-review-quick-fixes` branches in the backend and dashboard repositories.
 The two releases belong together. Existing warehouse values and the Verified
 field are unchanged by sending, approving, dismissing or stamping a review.
 
-**Verdict: ready for a controlled backend/dashboard production rollout after
-the stamp migration and the deployed smoke check below.** Local validation is
-complete. Production credentials, real model inference and production-scale
-capacity were not exercised; no deployment or production write was performed.
+**Rollout status, 18 December:** the additive Reviewed migration was applied to
+the authorized live database on 16 December. The updated dashboard/backend are
+available locally against that database for UX acceptance. Read-only checks of
+filter options, stage counts and stamp-table availability pass; no additional
+migration is needed for the subsequent chip and filter changes. The latest
+changes are not pushed or deployed. Real model inference and production-scale
+capacity still require the deployed smoke check below. The dashboard branch
+includes the newer main-branch tests through `c33654a`.
 
 ## PRD coverage
 
 | PRD | Delivered behavior |
 | --- | --- |
 | 1 | Admin bulk selection by multiple uploaders, city, multiple micromarkets and optional inclusive IST dates. A fixed, expiring preview shows the eligible count before confirmation. Only never-submitted eligible warehouses are admitted, with a second check under admission locks. |
-| 2, 11 | Dashboard cards have an AI switch, stage and flag count. The stage opens the existing AI review modal over the dashboard, including comments and the ordinary employee-assignment confirmation. |
+| 2, 11 | Dashboard cards have a Send to AI review action, stage and flag count. Review findings opens the existing AI review modal over the dashboard, including comments and the ordinary employee-assignment confirmation. |
 | 3–5 | Shared entered-by, saved batch sender (including Auto), and AI/manual stage filters combine with warehouse search, city/type/size and Reviewed status. Stage counts use matching warehouses per stage, including retained history; one warehouse may have history in several stages. |
-| 6 | Independent Reviewed stamp records the admin and date. Database triggers invalidate it on root or nested warehouse edits; the UI refreshes it after an edit. Optimistic revision checks reject a stamp against changed evidence. Prior stamps remain in an audit table. |
-| 7, 12 | Mixed batches admit valid warehouses and return IDs grouped as sent, already in review, already reviewed (bulk only), not PEB, broker or not found. The switch, bulk dialog and Run QA show these outcomes. Out-of-scope dashboard cards explain why they cannot be sent. |
+| 6 | Independent Reviewed / Not reviewed header chip records the admin and date. Database triggers invalidate it on root or nested warehouse edits; the UI refreshes it after an edit. Optimistic revision checks reject a stamp against changed evidence. Clearing checks the saved stamp version and atomically records the actor in audit_logs; prior stamp events are retained. |
+| 7, 12 | Mixed batches admit valid warehouses and return IDs grouped as sent, already in review, already reviewed (bulk only), not PEB, broker or not found. The send action, bulk dialog and Run QA show these outcomes. Out-of-scope dashboard cards explain why they cannot be sent. |
 | 8 | Run QA starts empty, accepts comma/space/newline IDs or a named ID column in CSV/XLSX, deduplicates and displays the count. Partial retries retain successful chunks. |
 | 9, 10, 13 | AI and manual review lists share dashboard search, four sort modes, uploader metadata and elapsed review days. |
 | 14 | Selected AI reviews can be approved or dismissed with a count confirmation and comment. Dismissal requires a reason. Per-item conflicts remain visible; approval leaves employee assignment to its existing confirmation. |
 
-Fresh admin authorization protects mutations, metadata/filter endpoints and
-review filters on warehouse/map reads. Non-admin summaries expose adjudicated
-outcomes only for that uploader's own entries, even with view-all access. They
-never expose pending AI flags. Email matching treats SQL wildcard characters
-literally.
+Fresh admin authorization protects AI mutations, processing and decisions.
+Review filter options/counts, warehouse summaries and review query parameters
+on warehouse/map reads require fresh reviewer authorization (admins also have
+this capability) and warehouse access. Options and counts respect the caller's
+warehouse viewing scope, including searches and sender history. Ordinary users
+cannot access those AI endpoints. The existing manual field flags and original
+reviewer notes remain visible to warehouse viewers. Reviewer
+summaries retain the existing own-entry, adjudicated-outcome scope, even with
+view-all access; pending AI flags remain admin-only. Email matching treats SQL
+wildcard characters literally. The dashboard and both review queues keep the
+shared review controls inside their Filters panels.
 
 ## Limits and execution
 
@@ -46,8 +56,10 @@ literally.
   deployment's worker/cron configuration; this change does not provision a new
   scheduler.
 - Existing PEB/broker eligibility, model policy, field-review assignment,
-  evidence freshness and employee verification rules remain in force. A stale
-  dismissal preserves the audit and requests a fresh evaluation.
+  evidence freshness and employee verification rules remain in force. Both bulk
+  decisions check the entire QA snapshot. On changed evidence the service saves
+  the old decision in history, reports a conflict and schedules a new evaluation
+  if the warehouse still exists. Only explicit handoff can create an assignment.
 - Large sends are chunked and retryable, not an all-or-nothing transaction.
   Bulk approve/dismiss accepts at most 100 selected reviews and reports each
   success/conflict separately.
@@ -84,7 +96,8 @@ literally.
 
 Rollback the dashboard before the backend. Retain the additive tables, triggers
 and audit history; existing employee assignments continue through their normal
-workflow. No production deployment or migration was performed during this work.
+workflow. The migration has been applied to the authorized live database; the
+updated application has not been deployed to production.
 
 ## Initial implementation verification
 

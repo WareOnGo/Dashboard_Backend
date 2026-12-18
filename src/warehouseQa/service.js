@@ -8,6 +8,7 @@ const { candidateComment } = require('./reviewComments');
 const { requireEligible } = require('./eligibility');
 const { execution, executionHash } = require('./execution');
 const { freshness, changedFields } = require('./freshness');
+const { effectiveStage } = require('./queueFilters');
 const { contextFields, savedContextFields } = require('./reviewContext');
 
 const actorFor = (user) => ({
@@ -41,7 +42,7 @@ const resultFor = (item) => ({
           ? 'PARTIAL'
           : 'COMPLETE'
   },
-  queue_stage: require('./queueFilters').effectiveStage?.(item.result) || item.result.stage,
+  queue_stage: effectiveStage(item.result),
   run_id: item.runId,
   entered_by: item.snapshot.entered_by || null,
   sent_by: item.sent_by || null,
@@ -484,7 +485,7 @@ class QaService {
     return { ...(await this.status(result.id)), has_more: result.has_more ?? false };
   }
 
-  async confirm(repo, item, body, user, actor, { dismiss = false } = {}) {
+  async confirm(repo, item, body, user, actor, operation = 'confirm') {
     const { runId, warehouseId: whid } = item;
     if ((await repo.run(runId)).metadata.execution_hash !== executionHash)
       fail(409, 'QA_EXECUTION_CHANGED', 'The QA policy or engine changed. Run a new batch before assigning.');
@@ -509,19 +510,21 @@ class QaService {
         if (error.code !== 'QA_WAREHOUSE_NOT_FOUND') throw error;
       }
     }
-    const setup = await this.reviewSetup(item, user, live ? repo.db : null);
+    const setup = operation === 'confirm' ? await this.reviewSetup(item, user, live ? repo.db : null) : {};
     const updated = !current
       ? {
           ...clone(item.result),
           version: item.result.version + 1,
           last_modified_at: new Date().toISOString()
         }
-      : applyDecision(clone(item.result), dismiss ? 'dismiss' : 'confirm', body, actor, {
+      : applyDecision(clone(item.result), operation, body, actor, {
           assignees: setup.assignees || [],
           manualFields: contextFields(whid, setup)
         });
     const state = freshness(item.snapshot, current, updated);
-    if (dismiss && current && state.current) {
+    // A bulk decision covers the entire evaluation, including a clean result
+    // with no candidate dependencies. Recheck every field in that snapshot.
+    if (operation !== 'confirm' && current && state.current) {
       const changed = changedFields(item.snapshot, current);
       if (changed.length) Object.assign(state, { current: false, reason: 'SOURCE_CHANGED', changed_fields: changed });
     }
@@ -545,7 +548,7 @@ class QaService {
         await this.enqueue(repo, next, actor, [recheck]);
         updated.recheck_run_id = next.request_id;
       }
-    } else if (live && updated.handoff) {
+    } else if (operation === 'confirm' && live && updated.handoff) {
       const created = await this.fieldReviews.createInTransaction(repo.db, updated.handoff.payload, user, {
         sources: Object.fromEntries(
           updated.candidates
@@ -626,8 +629,8 @@ class QaService {
         if (item.status === 'FAILED')
           fail(409, 'QA_EVALUATION_FAILED', 'Retry the failed evaluation before reviewing its columns.');
         updated =
-          ['confirm', 'dismiss'].includes(operation)
-            ? await this.confirm(repo, item, body, user, actor, { dismiss: operation === 'dismiss' })
+          ['confirm', 'dismiss', 'approve'].includes(operation)
+            ? await this.confirm(repo, item, body, user, actor, operation)
             : applyDecision(clone(item.result), operation, body, actor);
         await repo.saveResult(runId, whid, updated);
       }

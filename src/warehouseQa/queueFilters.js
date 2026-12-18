@@ -1,9 +1,16 @@
 const { z } = require('zod');
 const { Prisma } = require('@prisma/client');
 const { fail } = require('./common');
+const { scope, allowedTypes, trimCharacters } = require('./eligibility');
 const insensitiveExact = require('../utils/insensitiveExact');
 const stages = ['AI_REVIEW', 'APPROVED', 'ASSIGNED', 'STALE', 'DISMISSED', 'employee', 'verify', 'previous'];
 const values = text => (text || '').split(',').map(s => s.trim()).filter(Boolean);
+function eligibleSnapshot(snapshot = Prisma.sql`snapshot`) {
+  const text = (field) =>
+    Prisma.sql`coalesce(lower(btrim(${snapshot}->'fields'->>${field}, ${trimCharacters})), '')`;
+  return Prisma.sql`(${text(scope.type_field)} IN (${Prisma.join(allowedTypes)})
+    AND ${text('isBroker')} <> 'yes' AND ${text('warehouseOwnerType')} <> 'broker')`;
+}
 // Inventory filters are unbounded by the page size. Bind one JSON array rather
 // than one SQL parameter per warehouse, including in queue pages and metrics.
 const idSetSql = ids => Prisma.sql`SELECT value::integer FROM jsonb_array_elements_text(${JSON.stringify(ids)}::jsonb)`;
@@ -70,7 +77,8 @@ async function extraWhere(db, filters) {
       // Match stage and sender on the same saved review. A later run by another
       // admin must not move this sender's historical result into a new stage.
       predicates.push(Prisma.sql`EXISTS (SELECT 1 FROM "WarehouseQaItem" i JOIN "WarehouseQaRun" r ON r.id=i."runId"
-        WHERE i."warehouseId"=w.id AND i.result IS NOT NULL AND ${stageSql(Prisma.sql`i.result`)}=${stage}
+        WHERE i."warehouseId"=w.id AND i.result IS NOT NULL AND ${eligibleSnapshot(Prisma.sql`i.snapshot`)}
+        AND ${stageSql(Prisma.sql`i.result`)}=${stage}
         ${filters.sentBy ? Prisma.sql`AND (${senderSql(filters.sentBy, Prisma.sql`r.actor`)})` : Prisma.empty})`);
     }
   }
@@ -90,4 +98,4 @@ async function extraWhere(db, filters) {
 const effectiveStage = row => row.stage === 'ASSIGNED_LOCAL' || (row.stage === 'AI_REVIEW' &&
   (row.candidates.some(c => c.decision === 'APPROVED') || !row.candidates.length && row.bulk_approval?.at) &&
   row.candidates.every(c => c.decision !== 'PENDING')) ? 'APPROVED' : row.stage;
-module.exports = { effectiveStage, stages, values, queryFields, stageSql, senderSql, manualSenderSql, idSetSql, extraWhere };
+module.exports = { eligibleSnapshot, effectiveStage, stages, values, queryFields, stageSql, senderSql, manualSenderSql, idSetSql, extraWhere };

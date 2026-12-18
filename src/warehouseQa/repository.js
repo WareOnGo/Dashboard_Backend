@@ -1,16 +1,9 @@
 const { randomUUID } = require('node:crypto');
 const { Prisma } = require('@prisma/client');
 const { fail } = require('./common');
-const { scope, allowedTypes, trimCharacters } = require('./eligibility');
 const json = JSON.stringify;
-const { stageSql, senderSql, idSetSql } = require('./queueFilters');
+const { eligibleSnapshot, stageSql, senderSql, idSetSql } = require('./queueFilters');
 const REVIEW_ACTIONS = ['DECISION', 'ADMIN_FLAGS', 'REMOVE_ADMIN_FLAG', 'REVIEW_CLEAN', 'CONFIRM', 'APPROVE', 'DISMISS'];
-function eligibleSnapshot(snapshot = Prisma.sql`snapshot`) {
-  const text = (field) =>
-    Prisma.sql`coalesce(lower(btrim(${snapshot}->'fields'->>${field}, ${trimCharacters})), '')`;
-  return Prisma.sql`(${text(scope.type_field)} IN (${Prisma.join(allowedTypes)})
-    AND ${text('isBroker')} <> 'yes' AND ${text('warehouseOwnerType')} <> 'broker')`;
-}
 class QaRepository {
   constructor(db, { maxConcurrency = 2 } = {}) {
     this.db = db;
@@ -100,7 +93,7 @@ class QaRepository {
         WHERE e."runId" = "WarehouseQaItem"."runId" AND e."warehouseId" = "WarehouseQaItem"."warehouseId"
           AND lower(btrim(e.actor->>'email')) = ${reviewerEmail.trim().toLowerCase()}
           AND ${confirmedStage
-            ? Prisma.sql`e.action = 'CONFIRM' AND e.response->>'stage' = ${stage}`
+            ? Prisma.sql`e.action IN ('CONFIRM', 'DISMISS', 'APPROVE') AND e.response->>'stage' = ${stage}`
             : Prisma.sql`e.action IN (${Prisma.join(REVIEW_ACTIONS)})`}
       )`);
     }

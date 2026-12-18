@@ -72,3 +72,34 @@ send, worker completion, stale Reviewed rejection/edit invalidation, and employe
 visibility. The local E2E uses fixture inference with real API/database behavior.
 Production infrastructure and sustained production-volume load have not been
 validated. Nothing was pushed, deployed or migrated in production.
+
+## Follow-up review on 18 December 2026
+
+The comparison used backend main `264bd7e` and dashboard main `c33654a`.
+The dashboard includes the latter commit's expanded regression suite. The
+review did not change the model, SOP, inference rules or execution hash.
+
+| Reproduced problem | Correction and regression coverage |
+| --- | --- |
+| A warehouse changed after evaluation could still receive bulk approval. | Both bulk decisions check current evidence under the warehouse lock. A database test covers two selected warehouses, one stale result, one recheck across retries and zero assignments. |
+| Filtering by reviewer missed dismissals and stale decisions. | Match the final stage on the recorded confirmation, approval or dismissal event. Tests check the acting admin and a different address. |
+| An older out-of-scope result appeared on a card or in inventory filters. | The card, stage filters, counts and queue share the same snapshot eligibility predicate. A historical RCC fixture exercises all four. |
+| A nested warehouse edit could hold the detail lock while waiting for the parent locked by Reviewed. | The stamp request returns a conflict immediately when the detail row is busy. Two concurrent database transactions verify the edit can finish. |
+| CSV imports converted values such as `1e2` into a different warehouse ID. | Validate literal CSV values. Failed uploads disable sending earlier IDs until corrected. Tests cover numeric coercion, recovery and submission. |
+| Background polling could replace selected versions during confirmation. | The dialog captures versions when it opens. A partial success displays a receipt without a second submit action. An interrupted request reuses its operation ID. |
+
+Bulk previews now read only IDs, warehouse types and broker indicators. Actual
+submission still checks eligibility and reloads current evidence in bounded
+batches. The 16 December stamp migration covers this revision.
+
+On Node 22, all 2,479 unit and HTTP tests and 464 integration tests passed.
+The database tests used disposable PostGIS. Prisma validation, analytics
+access, five image migration and approval checks, and 54 offline export checks
+passed. The repository's offline command skips 12 rendering checks.
+
+All 25 Chromium scenarios passed against the matching dashboard, Express and
+disposable database. These included the end-to-end AI journey and 12 manual
+review scenarios at each of 1280 and 390 pixels. Inference used fixtures and
+messaging was disabled. Both repositories trigger deployment from main.
+Release the backend first, then the dashboard, and verify the configured
+provider and worker with a small authorized batch before a wider rollout.

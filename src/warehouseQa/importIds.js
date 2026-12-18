@@ -32,7 +32,9 @@ async function importIds({ filename, content }) {
     if (!buffer.length || buffer.length > 2 * 1024 * 1024) throw new Error('Use a file up to 2 MB');
     const ExcelJS = require('exceljs');
     const workbook = new ExcelJS.Workbook();
-    if (/\.csv$/i.test(filename)) await workbook.csv.read(Readable.from(buffer));
+    // ExcelJS normally coerces strings such as 1e2 or 0x10 to numbers before
+    // validation. Keep CSV identifiers literal, just like pasted IDs.
+    if (/\.csv$/i.test(filename)) await workbook.csv.read(Readable.from(buffer), { map: value => value });
     else if (/\.xlsx$/i.test(filename)) { checkZip(buffer); await workbook.xlsx.load(buffer); }
     else throw new Error('Use CSV or Excel (.xlsx)');
     const sheet = workbook.worksheets[0];

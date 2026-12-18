@@ -1,6 +1,10 @@
 const { randomUUID } = require('node:crypto');
 const ExcelJS = require('exceljs');
 const { parseIds, importIds } = require('../../src/warehouseQa/importIds');
+test.each(['1e2', '0x10', '1.0', '+1'])('CSV rejects %s instead of converting it to a different warehouse ID', async value => {
+  const content = Buffer.from('Warehouse ID\n' + value).toString('base64');
+  await expect(importIds({ filename: 'ids.csv', content })).rejects.toMatchObject({ code: 'QA_INVALID_FILE' });
+});
 const { applyDecision } = require('../../src/warehouseQa/workflow');
 const { result, row } = require('../fixtures/warehouseQa');
 const { QaOperations } = require('../../src/warehouseQa/operations');

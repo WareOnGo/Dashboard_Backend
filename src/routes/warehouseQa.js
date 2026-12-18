@@ -3,6 +3,7 @@ const { timingSafeEqual } = require('node:crypto');
 const { z } = require('zod');
 const { authMiddleware } = require('../middleware/authMiddleware');
 const { CAPS } = require('../utils/access');
+const { warehouseScope } = require('../utils/warehouseAccess');
 const { QaError } = require('../warehouseQa/common');
 const contracts = require('../warehouseQa/contracts');
 const { QaOperations } = require('../warehouseQa/operations');
@@ -104,14 +105,21 @@ function createRouter({
     cronAuth(cronSecret),
     route((service) => service.health())
   );
-  router.get('/warehouse-summaries', auth.authenticateJWT, auth.requireAccess(CAPS.WAREHOUSE_VIEW_OWN, { fresh: true }), route((service, req) => {
+  const reviewRead = [
+    auth.authenticateJWT,
+    auth.requireAccess(CAPS.WAREHOUSE_VIEW_OWN, { fresh: true }),
+    auth.requireAccess(CAPS.REVIEW, { fresh: true })
+  ];
+  router.get('/warehouse-summaries', reviewRead, route((service, req) => {
     const ids = z.string().regex(/^\d+(,\d+)*$/).parse(req.query.ids).split(',').map(Number);
     z.array(contracts.warehouseId).min(1).max(100).parse(ids);
     return new QaOperations(service).summaries(ids, req.user);
   }));
+  router.get('/options', reviewRead, route((service, req) =>
+    new QaOperations(service).options(warehouseScope(req.user))));
+  router.get('/stage-counts', reviewRead, route((service, req) =>
+    new QaOperations(service).counts(warehouseFilters.strict().parse(req.query), warehouseScope(req.user))));
   router.use(auth.authenticateJWT, auth.requireAccess(CAPS.ADMIN, { fresh: true }));
-  router.get('/options', route(service => new QaOperations(service).options()));
-  router.get('/stage-counts', route((service, req) => new QaOperations(service).counts(warehouseFilters.strict().parse(req.query))));
   router.post('/bulk/preview', route((service, req) => new QaOperations(service).preview(bulkFilters.strict().parse(req.body), req.user)));
   router.post('/bulk/send', route((service, req) => new QaOperations(service).send(z.object({
     request_id: z.uuid(), preview_id: z.uuid(), confirmed_count: z.number().int().min(0).max(10000)
@@ -121,6 +129,8 @@ function createRouter({
   }).strict().parse(req.body)).then(warehouse_ids => ({ warehouse_ids, count: warehouse_ids.length }))));
   router.post('/warehouses/:whid/reviewed', route((service, req) => new QaOperations(service).stamp(warehouseId.parse(req.params.whid),
     z.object({ expected_revision: z.string().regex(/^[a-f0-9]{32}$/) }).strict().parse(req.body), req.user)));
+  router.post('/warehouses/:whid/reviewed/clear', route((service, req) => new QaOperations(service).clearStamp(warehouseId.parse(req.params.whid),
+    z.object({ expected_version: z.string().regex(/^[a-f0-9]{32}$/) }).strict().parse(req.body), req.user)));
   router.post('/bulk/resolve', route((service, req) => new QaOperations(service).resolve(z.object({
     request_id: z.uuid(), action: z.enum(['approve', 'dismiss']), note: z.string().trim().min(1).max(500),
     reason: z.enum(contracts.reasons).optional(),

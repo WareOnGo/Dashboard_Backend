@@ -33,10 +33,13 @@ function fixture() {
     setCache: jest.fn(async (key, value) => cache.set(key, structuredClone(value)))
   };
   repo.transaction = fn => fn(repo);
+  const findMany = jest.fn().mockResolvedValue([1, 2, 3, 4, 5].map(id => ({
+    id, warehouseType: id === 3 ? 'RCC' : 'PEB', isBroker: id === 4 ? 'Yes' : 'No',
+  })));
   const service = { handoffMode: 'field-review', repository: repo,
-    source: { matchingIds: jest.fn().mockResolvedValue([1, 2, 3, 4, 5, 6]), load: jest.fn().mockResolvedValue([row(1), row(2), row(3, { warehouseType: 'RCC' }), row(4, { isBroker: 'Yes' }), row(5)]) },
+    source: { matchingIds: jest.fn().mockResolvedValue([1, 2, 3, 4, 5, 6]), read: fn => fn({ warehouse: { findMany } }) },
     create: jest.fn(async body => ({ id: body.request_id, summary: { sent: body.warehouse_ids, already_in_review: [], not_peb: [], broker: [], not_found: [] } })) };
-  return { cache, repo, service, ops: new QaOperations(service) };
+  return { cache, repo, service, findMany, ops: new QaOperations(service) };
 }
 test('bulk preview classifies all skipped reasons and binds a fixed selection to the requester', async () => {
   const { ops, repo, cache } = fixture();
@@ -48,10 +51,13 @@ test('bulk preview classifies all skipped reasons and binds a fixed selection to
   await expect(ops.send({ preview_id: preview.preview_id, request_id: randomUUID(), confirmed_count: 1 }, { id: 2 })).rejects.toMatchObject({ code: 'QA_PREVIEW_NOT_FOUND' });
 });
 test('large sends use bounded durable child runs and replay the same summary after a lost response', async () => {
-  const { ops, service } = fixture();
+  const { ops, service, findMany } = fixture();
   const ids = Array.from({ length: 205 }, (_, i) => i + 1);
-  service.source.matchingIds.mockResolvedValue(ids); service.source.load.mockResolvedValue(ids.map(id => row(id)));
+  service.source.matchingIds.mockResolvedValue(ids);
+  findMany.mockResolvedValue(ids.map(id => ({ id, warehouseType: 'PEB' })));
   const preview = await ops.preview({}, user);
+  expect(findMany).toHaveBeenCalledWith({ where: { id: { in: ids } },
+    select: { id: true, warehouseType: true, isBroker: true, warehouseOwnerType: true } });
   const body = { request_id: randomUUID(), preview_id: preview.preview_id, confirmed_count: 205 };
   const first = await ops.send(body, user);
   expect(first).toMatchObject({ queued: 205, skipped: 0 });

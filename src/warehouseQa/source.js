@@ -93,12 +93,12 @@ class QaSource {
     );
   }
 
-  async matchingIds(filters, { limit } = {}) {
+  async matchingIds(filters, { limit, accessWhere = {} } = {}) {
     if (this.mode !== 'warehouse') fail(409, 'QA_SOURCE_REQUIRED', 'Warehouse filters need the warehouse source.');
     return this.read(async tx => {
       const WarehouseService = require('../services/warehouseService');
       const WarehouseModel = require('../models/warehouseModel');
-      const { where } = await new WarehouseService(new WarehouseModel(tx)).resolveSearch(filters);
+      const { where } = await new WarehouseService(new WarehouseModel(tx)).resolveSearch(filters, accessWhere);
       return (await tx.warehouse.findMany({ where, select: { id: true }, orderBy: { id: 'asc' }, ...(limit ? { take: limit } : {}) })).map(row => row.id);
     });
   }

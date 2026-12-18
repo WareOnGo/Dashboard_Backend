@@ -32,7 +32,7 @@ beforeAll(async () => {
 });
 afterAll(async () => { await db.$disconnect(); await root.$executeRawUnsafe(`DROP SCHEMA "${schema}" CASCADE`); await root.$disconnect(); });
 beforeEach(async () => {
-  await db.$executeRawUnsafe('TRUNCATE "WarehouseQaEvent","WarehouseQaItem","WarehouseQaRun","WarehouseQaCache","WarehouseQaCursor","WarehouseReviewStampEvent","WarehouseFieldReview" CASCADE');
+  await db.$executeRawUnsafe('TRUNCATE "WarehouseQaEvent","WarehouseQaItem","WarehouseQaRun","WarehouseQaCache","WarehouseQaCursor","WarehouseReviewStampEvent","WarehouseFieldReview",audit_logs CASCADE');
   await db.warehouse.deleteMany(); await db.verifiedNumber.deleteMany();
   await db.verifiedNumber.createMany({ data: [
     { id: 1, name: admin.name, email: admin.email, phone_number: 'test-admin', is_active: true, adminAccess: true },
@@ -79,6 +79,28 @@ test('queue full search, sender filters, employee filters, sorting and counts ag
   expect(await ops.counts({})).toMatchObject({ APPROVED: 1, AI_REVIEW: 1 });
   expect(await source.matchingIds({ reviewStage: 'APPROVED' })).toEqual([101]);
 });
+test('historic out-of-scope evaluations stay out of the stage filter, queue and card', async () => {
+  await send([101, 102]); await complete();
+  await db.$executeRaw`UPDATE "WarehouseQaItem" SET snapshot=jsonb_set(snapshot, '{fields,warehouseType}', '"RCC"') WHERE "warehouseId"=102`;
+  expect((await service.list('inbox', { stage: 'AI_REVIEW' })).total).toBe(1);
+  expect(await ops.counts({})).toMatchObject({ AI_REVIEW: 1 });
+  expect(await source.matchingIds({ reviewStage: 'AI_REVIEW' })).toEqual([101]);
+  expect((await ops.summaries([102], admin))[0]).not.toHaveProperty('review');
+});
+test('restricted reviewers only get counts and filter suggestions from their own warehouses', async () => {
+  await db.warehouse.update({ where: { id: 102 }, data: { city: 'Pune', micromarket: ['Hidden area'] } });
+  await send([101]);
+  await service.create({ request_id: randomUUID(), warehouse_ids: [102], mode: 'BACKFILL' }, { ...admin, id: 3, email: 'other-sender@example.com' });
+  await complete();
+  const scope = { uploadedBy: { equals: employee.email, mode: 'insensitive' } };
+  expect(await ops.counts({}, scope)).toMatchObject({ AI_REVIEW: 1 });
+  expect(await ops.counts({ search: '102' }, scope)).toMatchObject({ AI_REVIEW: 0 });
+  const options = await ops.options(scope);
+  expect(options.cities).toEqual(['Bhiwandi']);
+  expect(options.micromarkets).toEqual(['Bhiwandi North']);
+  expect(options.employees.map(person => person.value)).toEqual([employee.email]);
+  expect(options.senders.map(person => person.value)).toEqual(['auto', admin.email]);
+});
 test('stage counts and dashboard filters keep a sender attached to the same review, including history', async () => {
   const first = await send([101]); await complete();
   await service.mutate(first.id, 101, 'dismiss', { request_id: randomUUID(), expected_version: 0, reason: 'NOT_ACTIONABLE', note: 'Resolved.' }, admin);
@@ -88,6 +110,16 @@ test('stage counts and dashboard filters keep a sender attached to the same revi
   expect(await ops.counts({ sentBy: admin.email })).toMatchObject({ AI_REVIEW: 0, DISMISSED: 1 });
   expect(await source.matchingIds({ sentBy: admin.email, reviewStage: 'AI_REVIEW' })).toEqual([]);
   expect(await source.matchingIds({ sentBy: admin.email, reviewStage: 'DISMISSED' })).toEqual([101]);
+});
+test('a nested edit holding the detail lock conflicts with stamping without blocking the editor', async () => {
+  const before = await displayedWarehouse(101);
+  await db.$transaction(async tx => {
+    await tx.$queryRaw`SELECT id FROM "WarehouseData" WHERE "warehouseId"=101 FOR UPDATE`;
+    await expect(ops.stamp(101, { expected_revision: before.review_revision }, admin))
+      .rejects.toMatchObject({ status: 409, code: 'QA_SOURCE_CHANGED' });
+    await tx.$executeRaw`UPDATE "WarehouseData" SET "powerKva"='99' WHERE "warehouseId"=101`;
+  });
+  expect((await ops.summaries([101], admin))[0].reviewed).toBeNull();
 });
 test('Reviewed is independent of Verified and clears after root and nested edits, with stale stamps rejected', async () => {
   const before = await displayedWarehouse(101);
@@ -111,6 +143,55 @@ test('employees see neither pending AI flags nor another uploader’s reviewed r
   expect(visible).toHaveLength(1); expect(visible[0]).toMatchObject({ warehouse_id: 101, review: { stage: 'APPROVED' } });
   expect(visible[0].revision).toBeUndefined();
 });
+
+test('Reviewed can be cleared and restored without changing warehouse data or deleting its history', async () => {
+  const before = await displayedWarehouse(101);
+  const stamp = await ops.stamp(101, { expected_revision: before.review_revision }, admin);
+  const summary = (await ops.summaries([101], admin))[0];
+  expect(summary.reviewed.version).toBe(stamp.version);
+  expect(stamp.version).toMatch(/^[a-f0-9]{32}$/);
+  await ops.clearStamp(101, { expected_version: stamp.version }, admin);
+  expect((await ops.summaries([101], admin))[0].reviewed).toBeNull();
+  expect(await source.matchingIds({ reviewedStatus: 'reviewed' })).toEqual([]);
+  expect(await source.matchingIds({ reviewedStatus: 'not_reviewed' })).toContain(101);
+  expect((await displayedWarehouse(101)).review_revision).toBe(before.review_revision);
+  expect(await db.$queryRaw`SELECT count(*)::int AS n FROM "WarehouseReviewStampEvent"`).toEqual([{ n: 1 }]);
+  const audit = await db.auditLog.findFirst({ where: { action: 'REVIEW_STAMP_CLEARED' } });
+  expect(audit).toMatchObject({ entityId: '101', userEmail: admin.email, metadata: { version: stamp.version, previousReviewer: { email: admin.email } } });
+  await ops.clearStamp(101, { expected_version: stamp.version }, admin);
+  expect(await db.auditLog.count({ where: { action: 'REVIEW_STAMP_CLEARED' } })).toBe(1);
+  const restored = await ops.stamp(101, { expected_revision: before.review_revision }, admin);
+  expect(restored.version).not.toBe(stamp.version);
+  await expect(ops.clearStamp(101, { expected_version: stamp.version }, admin)).rejects.toMatchObject({ code: 'QA_REVIEW_CHANGED' });
+  expect((await ops.summaries([101], admin))[0].reviewed.version).toBe(restored.version);
+});
+
+test('stamp versions distinguish changes within the same JavaScript millisecond', async () => {
+  await ops.stamp(101, { expected_revision: (await displayedWarehouse(101)).review_revision }, admin);
+  await db.$executeRaw`UPDATE "WarehouseReviewStamp" SET "reviewedAt"='2026-12-16 10:00:00.123001+00'::timestamptz WHERE "warehouseId"=101`;
+  const first = (await ops.summaries([101], admin))[0].reviewed;
+  await db.$executeRaw`UPDATE "WarehouseReviewStamp" SET "reviewedAt"='2026-12-16 10:00:00.123999+00'::timestamptz WHERE "warehouseId"=101`;
+  const second = (await ops.summaries([101], admin))[0].reviewed;
+  expect(first.at).toEqual(second.at);
+  expect(first.version).not.toBe(second.version);
+  await expect(ops.clearStamp(101, { expected_version: first.version }, admin)).rejects.toMatchObject({ code: 'QA_REVIEW_CHANGED' });
+  await ops.clearStamp(101, { expected_version: second.version }, admin);
+  expect((await ops.summaries([101], admin))[0].reviewed).toBeNull();
+});
+
+test('failure to save the clear audit record leaves the Reviewed stamp active', async () => {
+  const stamp = await ops.stamp(101, { expected_revision: (await displayedWarehouse(101)).review_revision }, admin);
+  await db.$executeRawUnsafe(`CREATE FUNCTION reject_stamp_clear_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+    IF NEW.action='REVIEW_STAMP_CLEARED' THEN RAISE EXCEPTION 'fixture audit failure'; END IF; RETURN NEW; END $$`);
+  await db.$executeRawUnsafe('CREATE TRIGGER reject_stamp_clear_audit BEFORE INSERT ON audit_logs FOR EACH ROW EXECUTE FUNCTION reject_stamp_clear_audit()');
+  try {
+    await expect(ops.clearStamp(101, { expected_version: stamp.version }, admin)).rejects.toThrow();
+    expect((await ops.summaries([101], admin))[0].reviewed.version).toBe(stamp.version);
+  } finally {
+    await db.$executeRawUnsafe('DROP TRIGGER reject_stamp_clear_audit ON audit_logs');
+    await db.$executeRawUnsafe('DROP FUNCTION reject_stamp_clear_audit()');
+  }
+});
 test('bulk dismissal uses freshness checks and preserves per-item conflicts', async () => {
   const run = await send([101, 102]); await complete();
   await db.warehouse.update({ where: { id: 102 }, data: { clearHeightFt: '99 feet' } });
@@ -119,6 +200,26 @@ test('bulk dismissal uses freshness checks and preserves per-item conflicts', as
   expect(outcome.succeeded).toEqual([101]); expect(outcome.failed[0]).toMatchObject({ warehouse_id: 102, code: 'QA_SOURCE_CHANGED' });
   expect((await repository.item(run.id, 101)).result.stage).toBe('DISMISSED');
   expect((await repository.item(run.id, 102)).result.stage).toBe('STALE');
+  for (const [stage, id] of [['DISMISSED', 101], ['STALE', 102]]) {
+    const filtered = await service.list('inbox', { stage, reviewerEmail: admin.email });
+    expect(filtered.warehouses.map(row => row.warehouse_id)).toEqual([id]);
+    expect((await service.list('inbox', { stage, reviewerEmail: employee.email })).total).toEqual(0);
+  }
+});
+
+test('bulk approval rejects changed evidence, schedules a single recheck and never assigns an employee', async () => {
+  const run = await send([101, 102]); await complete();
+  await db.warehouse.update({ where: { id: 102 }, data: { clearHeightFt: '99 feet' } });
+  const body = { request_id: randomUUID(), action: 'approve', note: 'Checked the original.',
+    items: [101, 102].map(warehouse_id => ({ warehouse_id, run_id: run.id, expected_version: 0 })) };
+  const outcome = await ops.resolve(body, admin);
+  expect(outcome.succeeded).toEqual([101]);
+  expect(outcome.failed).toMatchObject([{ warehouse_id: 102, code: 'QA_SOURCE_CHANGED' }]);
+  expect((await repository.item(run.id, 102)).result).toMatchObject({ stage: 'STALE', recheck_run_id: expect.any(String) });
+  expect((await service.list('inbox', { stage: 'STALE', reviewerEmail: admin.email })).total).toBe(1);
+  expect(await ops.resolve(body, admin)).toEqual(outcome);
+  expect((await repository.runs())).toHaveLength(2);
+  expect(await db.warehouseFieldReview.count()).toBe(0);
 });
 
 test('ownership and employee matching treat email wildcards literally', async () => {

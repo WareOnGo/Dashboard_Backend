@@ -13,6 +13,17 @@ const grant = overrides => {
 };
 beforeEach(() => { reset(); grant(); });
 
+test.each([
+    '/api/warehouses?reviewStage=AI_REVIEW', '/api/warehouses/search?sentBy=auto',
+    '/api/warehouses/coordinates?reviewedStatus=reviewed', '/api/geo/warehouses?bbox=75,22,76,23&reviewStage=APPROVED',
+    '/api/field-reviews?enteredBy=colleague',
+])('view-all employees cannot use review filters on %s', async path => {
+    grant({ viewAllWarehouseEntries: true });
+    await auth('get', path).expect(403);
+    expect(prisma.warehouse.findMany).not.toHaveBeenCalled();
+    expect(prisma.$queryRaw).not.toHaveBeenCalled();
+});
+
 test.each(['/api/warehouses?all=true&uploadedBy=colleague', '/api/warehouses?ids=123,124', '/api/warehouses/coordinates', '/api/warehouses/search'])
 ('own-only scope cannot be overridden through %s', async path => {
     prisma.warehouse.findMany.mockResolvedValue([own]);
