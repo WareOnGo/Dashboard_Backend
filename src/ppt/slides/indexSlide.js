@@ -1,4 +1,5 @@
 // ppt-slides/indexSlide.js
+const { formatArea } = require('../utils/textFormat');
 const { formatHandover } = require('../utils/handover');
 
 /**
@@ -120,43 +121,6 @@ function formatRentalRate(ratePerSqft) {
     // Remove any existing "/-" suffix and add it consistently
     const cleanRate = ratePerSqft.toString().replace('/-', '').trim();
     return `${cleanRate}/-`;
-}
-
-/**
- * Formats area from totalSpaceSqft array or single value
- * @param {Array|number|string} totalSpaceSqft - Area value(s)
- * @returns {string} Formatted area string
- */
-function formatArea(totalSpaceSqft) {
-    if (!totalSpaceSqft) {
-        return 'N/A';
-    }
-    
-    if (Array.isArray(totalSpaceSqft)) {
-        if (totalSpaceSqft.length === 0) {
-            return 'N/A';
-        }
-        // Join multiple areas with commas and format with thousand separators
-        return totalSpaceSqft
-            .map(area => formatNumberWithCommas(area))
-            .join(', ');
-    } else {
-        // Single value
-        return formatNumberWithCommas(totalSpaceSqft);
-    }
-}
-
-/**
- * Formats numbers with comma separators for thousands
- * @param {number|string} num - Number to format
- * @returns {string} Formatted number string
- */
-function formatNumberWithCommas(num) {
-    if (!num && num !== 0) {
-        return 'N/A';
-    }
-    
-    return num.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',');
 }
 
 module.exports = { generateIndexSlide };

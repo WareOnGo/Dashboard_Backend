@@ -1,6 +1,6 @@
 const { COLORS, FONT } = require('./themeV2');
 const { addFooter, addTopRightLogo } = require('./chromeV2');
-const { formatWarehouseLocation } = require('../../utils/textFormat');
+const { formatArea, formatWarehouseLocation } = require('../../utils/textFormat');
 const { formatHandover } = require('../../utils/handover');
 const { asValue } = require('../propertyFields');
 
@@ -30,7 +30,7 @@ function generateIndexSlideV2(pptx, warehouses, flags = {}, fallbacks = {}) {
 
     const rows = warehouses.map((w, i) => {
         const location = formatWarehouseLocation(w);
-        const area = Array.isArray(w.totalSpaceSqft) ? w.totalSpaceSqft.join(', ') : (w.totalSpaceSqft || 'N/A');
+        const area = formatArea(w.totalSpaceSqft, Array.isArray(w.totalSpaceSqft) ? '' : 'N/A');
         // V3 opts into its fallback wording, including legacy blank/NA values.
         const displayedArea = fallbacks.area ? (asValue(area) ?? fallbacks.area) : area;
         const rate = fallbacks.rental ? asValue(w.ratePerSqft) : w.ratePerSqft;

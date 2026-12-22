@@ -173,7 +173,7 @@ async function generateDetailedSlideTci(pptx, warehouse, selectedPhotoUrls, opti
         }
         const valueCell = row.url
             ? { text: row.value, options: { ...valueOpts, hyperlink: { url: row.url }, color: COLORS.hyperlink, underline: { style: 'sng' } } }
-            : { text: clamp(row.value ?? 'N/A'), options: valueOpts };
+            : { text: row.layoutValue != null ? row.value : clamp(row.value ?? 'N/A'), options: valueOpts };
         return [{ text: row.label, options: labelOpts }, valueCell];
     });
 

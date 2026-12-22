@@ -1,6 +1,27 @@
 // ppt-slides/mainSlide.js
 const { fetchWarehouseImage } = require('../utils/image');
+const { areaField, formatSqftInText } = require('../utils/textFormat');
 const { formatHandover } = require('../utils/handover');
+
+// The Standard sidebar has room for four lines before the fixed Commercials
+// heading. Its 1.8-inch, 9pt value column fits about 29 grouped characters.
+// Keep the original list if the extra punctuation would crowd the heading.
+function carpetAreaText(sizes) {
+    const { value, layoutValue } = areaField(sizes, { fallback: ' sqft' });
+    const charsPerLine = 29;
+    const maxLines = 4;
+    let lines = 1;
+    let used = 0;
+    for (const word of value.split(' ')) {
+        if (used + word.length > charsPerLine) {
+            if (lines === maxLines) return layoutValue;
+            lines++;
+            used = 0;
+        }
+        used += word.length + 1;
+    }
+    return value;
+}
 
 async function generateMainSlide(pptx, warehouse, selectedPhotoUrls, optionIndex, includeLocation = false) {
     const mainSlide = pptx.addSlide();
@@ -35,7 +56,7 @@ async function generateMainSlide(pptx, warehouse, selectedPhotoUrls, optionIndex
     textY += (propInfoData.length * 0.4) + 0.3;
     mainSlide.addText('Specifications', { x: 0.2, y: textY, w: 3.0, fontFace: 'Arial', fontSize: 11, color: '0077CC', bold: true });
     textY += 0.25;
-    const specsData = [[{ text: 'Carpet Area', options: { bold: true } }, `${warehouse.totalSpaceSqft.join(', ')} sqft`], [{ text: 'Warehouse Type', options: { bold: true } }, warehouse.warehouseType || 'N/A'], [{ text: 'Number of Docks', options: { bold: true } }, warehouse.numberOfDocks || 'N/A'], [{ text: 'Clear Height', options: { bold: true } }, warehouse.clearHeightFt || 'N/A'], [{ text: 'Compliances', options: { bold: true } }, warehouse.compliances || 'N/A'], [{ text: 'Other Specifications', options: { bold: true } }, warehouse.otherSpecifications || 'N/A']];
+    const specsData = [[{ text: 'Carpet Area', options: { bold: true } }, carpetAreaText(warehouse.totalSpaceSqft)], [{ text: 'Warehouse Type', options: { bold: true } }, warehouse.warehouseType || 'N/A'], [{ text: 'Number of Docks', options: { bold: true } }, warehouse.numberOfDocks || 'N/A'], [{ text: 'Clear Height', options: { bold: true } }, warehouse.clearHeightFt || 'N/A'], [{ text: 'Compliances', options: { bold: true } }, warehouse.compliances || 'N/A'], [{ text: 'Other Specifications', options: { bold: true } }, formatSqftInText(warehouse.otherSpecifications) || 'N/A']];
     mainSlide.addTable(specsData, { ...tableOptions, y: textY, rowH: 0.35 });
     textY += (specsData.length * 0.35) + 0.3;
     mainSlide.addText('Commercials', { x: 0.2, y: textY, w: 3.0, fontFace: 'Arial', fontSize: 11, color: '0077CC', bold: true });

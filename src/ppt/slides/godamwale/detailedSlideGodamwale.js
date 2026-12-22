@@ -1,6 +1,7 @@
 const { COLORS, FONT } = require('./themeGodamwale');
 const { addContentHeader, addWatermark, addBottomBar } = require('./chromeGodamwale');
 const { fetchWarehouseImage } = require('../../utils/image');
+const { areaField } = require('../../utils/textFormat');
 const { formatHandover } = require('../../utils/handover');
 
 const SIDEBAR_W = 2.85;
@@ -26,7 +27,7 @@ const cellText = (v) => (isRichValue(v) ? v.runs : clamp(v ?? 'N/A'));
 const buildTable = (slide, rows, y, threeCol = false) => {
     const labelOpts = { bold: true, color: COLORS.bg, fill: { color: COLORS.black }, fontFace: FONT_SEMIBOLD, fontSize: 7, valign: 'middle', margin: 0.05 };
     const valueOpts = { color: COLORS.navy, fill: { color: COLORS.sidebar }, fontFace: FONT, fontSize: 7, valign: 'middle', margin: 0.05 };
-    const cells = rows.map(([label, value]) => {
+    const cells = rows.map(([label, value, displayText]) => {
         if (threeCol && Array.isArray(value)) {
             return [
                 { text: label, options: labelOpts },
@@ -37,7 +38,7 @@ const buildTable = (slide, rows, y, threeCol = false) => {
         if (threeCol) {
             return [
                 { text: label, options: labelOpts },
-                { text: cellText(value), options: { ...valueOpts, colspan: 2 } },
+                { text: displayText ?? cellText(value), options: { ...valueOpts, colspan: 2 } },
             ];
         }
         return [
@@ -217,9 +218,7 @@ async function generateDetailedSlideGodamwale(pptx, warehouse, selectedPhotoUrls
     const specsLabelY = locationTableY + locationHeight + TABLE_TO_LABEL;
     const specsTableY = specsLabelY + LABEL_TO_TABLE;
     sectionLabel(slide, 'Specifications', specsLabelY - LABEL_LIFT);
-    const area = Array.isArray(warehouse.totalSpaceSqft) && warehouse.totalSpaceSqft.length
-        ? `${warehouse.totalSpaceSqft.join(', ')} sqft`
-        : 'N/A';
+    const area = areaField(warehouse.totalSpaceSqft);
     const wd = warehouse.WarehouseData || {};
     const yn = (v) => (v ? 'Y' : 'N');
     const landTypeStr = (wd.landType || '').trim();
@@ -240,7 +239,7 @@ async function generateDetailedSlideGodamwale(pptx, warehouse, selectedPhotoUrls
     const flooringValue = [warehouse.flooringType || 'Unverified', warehouse.floorStrengthPerSqm || 'Unverified'];
 
     const specRows = [
-        ['Offered Area', area],
+        ['Offered Area', area.layoutValue ?? area.value, area.value],
         ['Building', warehouse.warehouseType || 'N/A'],
         ['Docks', docksValue],
         ['Height', heightValue],

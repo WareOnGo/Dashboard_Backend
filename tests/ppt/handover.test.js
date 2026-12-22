@@ -12,7 +12,7 @@ const { createPptBufferGodamwale } = require('../../src/ppt/services/pptServiceG
 const { createPptBufferTci } = require('../../src/ppt/services/pptServiceTci');
 const { createPptBuffer } = require('../../src/ppt/services/pptService');
 const { createDetailedPptBuffer } = require('../../src/ppt/services/detailedPptService');
-const JSZip = require('jszip');
+const { exportedTables } = require('./exportedTables');
 
 // Fixed reference "today" so date-window assertions never drift with the clock.
 const NOW = new Date('2026-08-13T00:00:00Z');
@@ -382,20 +382,6 @@ describe('handover text reaches every deck that renders it', () => {
         });
     });
 });
-
-// Inspect the handover cells themselves, including both index and details.
-// A label elsewhere in a deck does not prove that these tables agree.
-const xmlTableRows = (xml) => [...xml.matchAll(/<a:tr\b[^>]*>([\s\S]*?)<\/a:tr>/g)]
-    .map((row) => [...row[1].matchAll(/<a:tc\b[^>]*>([\s\S]*?)<\/a:tc>/g)]
-        .map((cell) => [...cell[1].matchAll(/<a:t>([\s\S]*?)<\/a:t>/g)]
-            .map((text) => text[1]).join('')));
-
-async function exportedTables(buffer) {
-    const zip = await JSZip.loadAsync(buffer);
-    return Promise.all(zip.file(/^ppt\/slides\/slide\d+\.xml$/)
-        .sort((a, b) => a.name.localeCompare(b.name, 'en', { numeric: true }))
-        .map(async (file) => xmlTableRows(await file.async('string'))));
-}
 
 describe.each([
     ['standard', createPptBuffer],

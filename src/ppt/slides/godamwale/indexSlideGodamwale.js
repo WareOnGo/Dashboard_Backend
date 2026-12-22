@@ -1,6 +1,6 @@
 const { COLORS, FONT } = require('./themeGodamwale');
 const { addContentHeader, addWatermark, addBottomBar } = require('./chromeGodamwale');
-const { formatLocationText } = require('../../utils/textFormat');
+const { formatArea, formatLocationText } = require('../../utils/textFormat');
 const { formatHandover } = require('../../utils/handover');
 
 function generateIndexSlideGodamwale(pptx, warehouses) {
@@ -23,7 +23,7 @@ function generateIndexSlideGodamwale(pptx, warehouses) {
 
     const rows = warehouses.map((w, i) => {
         const location = formatLocationText(w.address) || formatLocationText([w.city, w.state].filter(Boolean).join(', ')) || 'N/A';
-        const area = Array.isArray(w.totalSpaceSqft) ? w.totalSpaceSqft.join(', ') : (w.totalSpaceSqft || 'N/A');
+        const area = formatArea(w.totalSpaceSqft, Array.isArray(w.totalSpaceSqft) ? '' : 'N/A');
         return [
             { text: String(i + 1), options: bodyCellBase },
             { text: String(w.id), options: bodyCellBase },

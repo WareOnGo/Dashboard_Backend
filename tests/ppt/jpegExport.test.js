@@ -104,15 +104,15 @@ describe.each(['v2', 'v3', 'godamwale', 'tci'])('%s offered area', type => {
         const areaValues = slides.filter(text => text.includes(areaLabel))
             .map(text => text[text.indexOf(areaLabel) + 1]);
         expect(areaValues).toEqual(usesPropertyFields ? [
-            'Offered area – 50000 sq. ft.',
-            'Offered area – 25000, 75000 sq. ft.',
+            'Offered area – 50,000 sq. ft.',
+            'Offered area – 25,000 / 75,000 sq. ft.',
             type === 'v3' ? 'To be confirmed' : 'N/A',
-        ] : ['50000 sqft', '25000, 75000 sqft', 'N/A']);
+        ] : ['50,000 sqft', '25,000 / 75,000 sqft', 'N/A']);
         if (type !== 'tci') {
             expect(slides.find(text => text.includes('INDEX')))
-                .toEqual(expect.arrayContaining(['50000', '25000, 75000']));
+                .toEqual(expect.arrayContaining(['50,000', '25,000 / 75,000']));
         }
-        expect(slides.flat().some(text => text.includes('99999'))).toBe(false);
+        expect(slides.flat().some(text => text.replaceAll(',', '').includes('99999'))).toBe(false);
         expect(contains(media, compressedJpeg)).toBe(true);
         expect(contains(media, jpeg)).toBe(false);
     });

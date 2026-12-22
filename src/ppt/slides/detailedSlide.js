@@ -1,6 +1,7 @@
 // ppt-slides/detailedSlide.js
 const { logError, logWarn } = require('../utils/logger');
 const { fetchWarehouseImage } = require('../utils/image');
+const { formatArea, formatSqftInText } = require('../utils/textFormat');
 const { formatHandover } = require('../utils/handover');
 
 /**
@@ -257,10 +258,9 @@ function renderTechnicalDetails(slide, warehouse, x, y, width) {
   // Prepare technical details data
   const warehouseData = warehouse.WarehouseData || {};
 
-  // Carpet area from totalSpaceSqft (join array with commas)
-  const carpetArea = Array.isArray(warehouse.totalSpaceSqft)
-    ? warehouse.totalSpaceSqft.join(', ') + ' sqft'
-    : (warehouse.totalSpaceSqft ? warehouse.totalSpaceSqft + ' sqft' : 'N/A');
+  const carpetArea = warehouse.totalSpaceSqft
+    ? `${formatArea(warehouse.totalSpaceSqft, '')} sqft`
+    : 'N/A';
 
   const technicalData = [
     [
@@ -317,7 +317,7 @@ function renderTechnicalDetails(slide, warehouse, x, y, width) {
     ],
     [
       { text: 'Amenities', options: { bold: true, fontSize: 9 } },
-      { text: warehouse.otherSpecifications || 'N/A', options: { fontSize: 9 } }
+      { text: formatSqftInText(warehouse.otherSpecifications) || 'N/A', options: { fontSize: 9 } }
     ]
   ];
 

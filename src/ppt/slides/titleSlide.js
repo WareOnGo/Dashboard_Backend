@@ -1,4 +1,5 @@
 const path = require('path');
+const { formatSqftInText } = require('../utils/textFormat');
 
 const LOGO_PATH = path.join(__dirname, '..', 'assets', 'WOG_logo_Transparent.png');
 
@@ -16,7 +17,7 @@ function generateTitleSlide(pptx, warehouse, customDetails) {
     titleSlide.addText(`Warehouse options for ${clientName}`, { x: 0.5, y: 4.2, w: '90%', h: 0.5, fontFace: 'Arial', fontSize: 24, bold: true, align: 'center', color: '000000' });
 
     // Use client requirement from form, or a default
-    const clientRequirement = customDetails.clientRequirement || `${warehouse.city || 'Area'}, ${warehouse.state || 'City Name'} - N/A sqft`;
+    const clientRequirement = formatSqftInText(customDetails.clientRequirement) || `${warehouse.city || 'Area'}, ${warehouse.state || 'City Name'} - N/A sqft`;
     titleSlide.addText(clientRequirement, { x: 0.5, y: 4.7, w: '90%', h: 0.5, fontFace: 'Arial', fontSize: 18, bold: true, align: 'center', color: '000000' });
 }
 

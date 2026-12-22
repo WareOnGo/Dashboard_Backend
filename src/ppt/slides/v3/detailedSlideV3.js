@@ -88,7 +88,7 @@ const rowHeight = (row, valueW) => {
     // The subheader spans both columns, so only its own text can wrap it.
     const lines = row.kind === 'subheader'
         ? linesFor(row.label, LABEL_W + valueW)
-        : Math.max(linesFor(row.label, LABEL_W), linesFor(clamp(row.value), valueW));
+        : Math.max(linesFor(row.label, LABEL_W), linesFor(clamp(row.layoutValue ?? row.value), valueW));
     return Math.max(lines * LINE_H + ROW_PAD, MIN_ROW_H);
 };
 
@@ -190,7 +190,7 @@ async function generateDetailedSlideV3(
                 text: clamp(row.value),
                 options: { ...valueOpts, hyperlink: { url: row.url }, color: COLORS.accentBlue, underline: { style: 'sng' } },
             }
-            : { text: clamp(row.value ?? 'N/A'), options: valueOpts };
+            : { text: row.layoutValue != null ? row.value : clamp(row.value ?? 'N/A'), options: valueOpts };
         return [{ text: row.label, options: labelOpts }, value];
     });
 

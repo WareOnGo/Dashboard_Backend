@@ -14,9 +14,11 @@
  * @property {'header'|'subheader'|'field'} kind
  * @property {string} label
  * @property {string} [value]
+ * @property {string} [layoutValue] - original text for row height calculations
  * @property {string} [url]  - present when the value should be a hyperlink
  */
 
+const { areaField } = require('../utils/textFormat');
 const { formatHandover } = require('../utils/handover');
 
 // Treat empty strings and the literal placeholders "NA" / "N/A" as null — they
@@ -62,9 +64,9 @@ function propertyFields(warehouse, flags = {}, now = new Date(), fallbacks = {})
 
     // The dashboard's Offered Area and the index both use totalSpaceSqft.
     // offeredSpaceSqft is a legacy column and can contain stale values.
-    const area = Array.isArray(warehouse.totalSpaceSqft) && warehouse.totalSpaceSqft.length
-        ? `Offered area – ${warehouse.totalSpaceSqft.join(', ')} sq. ft.`
-        : (fallbacks.area ?? 'N/A');
+    const area = areaField(warehouse.totalSpaceSqft, {
+        prefix: 'Offered area – ', suffix: ' sq. ft.', fallback: fallbacks.area,
+    });
 
     // Fire safety: concatenate measures with NOC status. "NA"/"N/A"/blank
     // measures are treated as null so we only show the NOC half when the
@@ -111,7 +113,7 @@ function propertyFields(warehouse, flags = {}, now = new Date(), fallbacks = {})
         { kind: 'field', label: 'Type of Option', value: asValue(warehouse.warehouseType) || 'N/A' },
         { kind: 'field', label: 'Google Coordinates', value: coords, url: (showMapsLocation && mapsUrl) || undefined },
         { kind: 'field', label: 'Status of Land', value: cluValue },
-        { kind: 'field', label: 'Area details', value: area },
+        { kind: 'field', label: 'Area details', ...area },
         { kind: 'field', label: 'Rental per sq. ft.', value: rental },
         { kind: 'field', label: 'Eaves Height', value: eaves },
         { kind: 'field', label: 'Type Of Flooring', value: asValue(warehouse.flooringType) || (fallbacks.flooring ?? 'Unverified') },
