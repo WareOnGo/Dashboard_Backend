@@ -1,3 +1,4 @@
+const { localProjection } = require('./localChecks');
 const { registry, profileHash } = require('./engine');
 const { clone, hash, fail } = require('./common');
 const { exclusion } = require('./eligibility');
@@ -6,7 +7,7 @@ const compoundFields = {
   availabilityReview: ['availability', 'availabilityLastReviewedOn'],
   handover: ['handoverType', 'handoverDate', 'handoverLeadValue', 'handoverLeadUnit']
 };
-const select = { id: true, createdAt: true, uploadedBy: true, status_updated_at: true, WarehouseData: { select: {} } };
+const select = { id: true, wogVerified: true, createdAt: true, uploadedBy: true, status_updated_at: true, WarehouseData: { select: {} } };
 for (const key of Object.keys(registry)) {
   if (key.startsWith('warehouseData.')) select.WarehouseData.select[key.split('.')[1]] = true;
   else for (const column of compoundFields[key] || [key]) select[column] = true;
@@ -16,7 +17,7 @@ function snapshot(warehouse, versions, mode, capturedAt) {
   const fields = Object.fromEntries(
     Object.keys(registry).map((key) => [
       key,
-      key.startsWith('warehouseData.')
+      registry[key].localOnly ? localProjection(key, warehouse) : key.startsWith('warehouseData.')
         ? (warehouse.WarehouseData?.[key.split('.')[1]] ?? null)
         : compoundFields[key]
           ? Object.fromEntries(compoundFields[key].map((column) => [column, warehouse[column] ?? null]))

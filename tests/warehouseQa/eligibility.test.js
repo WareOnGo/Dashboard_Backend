@@ -4,7 +4,7 @@ const { QaInference } = require('../../src/warehouseQa/inference');
 const { row, result, output } = require('../fixtures/warehouseQa');
 const { importPilot } = require('../../scripts/importWarehouseQaPilot');
 
-test.each(['RCC', 'BTS', 'Shed', 'PEB/RCC', 'Not Known', '', null, undefined])(
+test.each(['RCC', 'BTS', 'Shed/RCC', 'PEB/RCC', 'Not Known', '', null, undefined])(
   'type %j cannot enter deterministic or AI evaluation',
   async (type) => {
     const snapshot = { ...row(1, { warehouseType: type }), warehouse_type: 'PEB' };
@@ -23,8 +23,8 @@ test.each(['RCC', 'BTS', 'Shed', 'PEB/RCC', 'Not Known', '', null, undefined])(
   }
 );
 
-test.each(['PEB', 'peb', ' PEB ', '\tpeB\n', '\u00a0PEB\u00a0'])(
-  'an explicit PEB type %j is eligible after trimming and case normalization',
+test.each(['Shed', ' SHed ', 'PEB', 'peb', ' PEB ', '\tpeB\n', '\u00a0PEB\u00a0'])(
+  'an explicit in-scope type %j is eligible after trimming and case normalization',
   (type) => {
     const snapshot = row(1, { warehouseType: type });
     expect(exclusion(snapshot)).toBeNull();

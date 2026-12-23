@@ -487,5 +487,59 @@
     "section": "Commercials",
     "sensitive": false,
     "type": "text"
+  },
+  {
+    "key": "contactPerson",
+    "label": "Contact Person",
+    "section": "Owner Details",
+    "sensitive": false,
+    "type": "text"
+  },
+  {
+    "key": "address",
+    "label": "Address",
+    "section": "Location Details",
+    "sensitive": false,
+    "type": "textarea"
+  },
+  {
+    "key": "media",
+    "label": "Photos",
+    "section": "Media",
+    "sensitive": false,
+    "type": "media",
+    "localOnly": true
+  },
+  {
+    "key": "contactNumber",
+    "label": "Contact Number",
+    "section": "Owner Details",
+    "sensitive": true,
+    "type": "text",
+    "localOnly": true
+  },
+  {
+    "key": "alt_phone_number",
+    "label": "Alternate Phone Number",
+    "section": "Owner Details",
+    "sensitive": true,
+    "type": "text",
+    "localOnly": true
+  },
+  {
+    "key": "ownerAltPoc",
+    "label": "Owner Alternate POC",
+    "section": "Owner Details",
+    "sensitive": false,
+    "type": "text",
+    "localOnly": true
+  },
+  {
+    "key": "googleLocation",
+    "label": "Google Location URL",
+    "section": "Location",
+    "sensitive": false,
+    "type": "text",
+    "localOnly": true
   }
 ]

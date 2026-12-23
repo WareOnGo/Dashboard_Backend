@@ -128,22 +128,18 @@ test('media context is accepted only by bulk confirmation and is a bounded hash,
   expect(mutations.confirm.safeParse({ ...body, review: { ...body.review,
     human: [{ ...body.review.human[0], value: { images: ['https://example.test/forged.jpg'] } }]
   } }).success).toBe(false);
-  expect(() => action(result(row()), 'admin-flags', { field_key: 'media', note: 'Check gallery.' }))
-    .toThrow('Column is not in this snapshot.');
+  expect(() => action(result(row(1, { media: { imageCount: 4 } })), 'admin-flags', { field_key: 'media', note: 'Check gallery.' }))
+    .toThrow('Reload this review');
 });
 
-test('source projection omits personal contacts, addresses, media, embeddings and notes', () => {
+test('source includes local address and owner checks but excludes phone numbers, media, embeddings and notes', () => {
   for (const field of [
-    'contactPerson',
-    'contactNumber',
-    'address',
     'photos',
-    'media',
     'scoutNotes',
-    'ownerCompanyName',
-    'googleLocation'
+    'ownerCompanyName'
   ])
     expect(select[field]).toBeUndefined();
+  expect(select).toMatchObject({ address: true, contactPerson: true, contactNumber: true, media: true, googleLocation: true });
   for (const field of ['latitude', 'longitude', 'geog', 'embedding'])
     expect(select.WarehouseData.select[field]).toBeUndefined();
   const current = snapshot(
@@ -152,12 +148,16 @@ test('source projection omits personal contacts, addresses, media, embeddings an
       createdAt: new Date('2026-11-23T20:00:00Z'),
       warehouseType: 'PEB',
       handoverDate: new Date('2027-01-01'),
-      availability: 'No'
+      contactNumber: '9980088303', media: { images: ['private-image-url'] },
+      googleLocation: 'https://maps.example.test/private', availability: 'No'
     },
     {},
     'NEW_SUBMISSION',
     '2026-11-24T20:00:00Z'
   );
+  expect(current.fields).toMatchObject({ contactNumber: { validation: 'PHONE_VALID' },
+    media: { imageCount: 1, verified: false }, googleLocation: 'Provided' });
+  expect(JSON.stringify(current)).not.toMatch(/9980088303|private-image-url|maps.example.test/);
   expect(current.as_of_date).toBe('2026-11-25');
   expect(current.fields.handover.handoverDate).toBe('2027-01-01T00:00:00.000Z');
   expect(current.fields.availabilityReview.availability).toBe('No');

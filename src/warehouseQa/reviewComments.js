@@ -1,5 +1,5 @@
 const { policy, registry } = require('./policy');
-const { blank, measured, quantityWithUnitText } = require('./normalization');
+const { blank, boolean, measured, quantityWithUnitText } = require('./normalization');
 
 const common = new Map(policy.WAREHOUSE_QA.common_codes.map((entry) => [entry.code, entry]));
 const placeholders = new Set(policy.WAREHOUSE_QA.placeholder_tokens.map((value) => value.toLowerCase()));
@@ -19,11 +19,22 @@ function reviewComment(finding, fields) {
   const value = fields[finding.field_key];
   let code = finding.case_code;
   const label = registry[finding.review_field_key || finding.field_key]?.label || 'This field';
+  if (rule.id === 'F.FIRE_MEASURES' && /^(?:apcr|as per (?:client )?requirements?)$/i.test(String(value).trim())) {
+    const noc = boolean(fields['warehouseData.fireNocAvailable']);
+    if (noc === true) return 'With Fire NOC checked, describe the installed fire safety equipment.';
+    if (noc === false) return 'The current SOP allows on-request equipment when Fire NOC is unchecked. Review this older flag.';
+    return 'Confirm the Fire NOC answer before reviewing on-request equipment.';
+  }
   if (
     ['MISSING_REQUIRED', 'REQUIRED_PLACEHOLDER', 'PLACEHOLDER'].includes(code) &&
     typeof value === 'string' &&
     rule.placeholder_exceptions?.some((exception) => exception.toLowerCase() === value.trim().toLowerCase())
   ) {
+    const literal = Object.entries(rule.parameters.literal_cases || {}).find(
+      ([text]) => text.toLowerCase() === value.trim().toLowerCase()
+    );
+    const current = rule.cases.find((entry) => entry.code === literal?.[1]);
+    if (current?.verdict === 'BAD') return current.review_comment;
     return `${label} is recorded as ${displayedValue(value)}. The current SOP allows this wording; review or rerun this older flag.`;
   }
   if (

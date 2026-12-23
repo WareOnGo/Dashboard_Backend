@@ -8,6 +8,18 @@ function requestHash(request) {
   return hash(input);
 }
 
+function evaluationProvenance({ request, schema, prompt }) {
+  return {
+    request_hash: requestHash(request),
+    prompt_hash: hash(prompt),
+    output_schema_hash: hash(schema),
+    profile_hash: engine.profileHash,
+    engine_version: engine.profile.engine_version,
+    execution_hash: executionHash,
+    settings
+  };
+}
+
 class QaInference {
   constructor({ repository, apiKey, fetchImpl = fetch }) {
     this.repository = repository;
@@ -17,15 +29,7 @@ class QaInference {
 
   async evaluate(row) {
     const { request, schema, prompt, host } = engine.aiRequest(row, row.as_of_date);
-    const provenance = {
-      request_hash: requestHash(request),
-      prompt_hash: hash(prompt),
-      output_schema_hash: hash(schema),
-      profile_hash: engine.profileHash,
-      engine_version: engine.profile.engine_version,
-      execution_hash: executionHash,
-      settings
-    };
+    const provenance = evaluationProvenance({ request, schema, prompt });
     const fingerprint = hash(provenance);
     const cached = await this.repository.cache('inference:' + fingerprint);
     if (cached) {
@@ -104,4 +108,4 @@ class QaInference {
     return { result: engine.assemble(row, [...host, ...accepted], model), artifact };
   }
 }
-module.exports = { QaInference, MODEL, TIMEOUT_MS };
+module.exports = { QaInference, evaluationProvenance, MODEL, TIMEOUT_MS };

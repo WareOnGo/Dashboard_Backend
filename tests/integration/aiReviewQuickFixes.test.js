@@ -56,6 +56,24 @@ test('bulk previews combine employee, city, micromarket and IST dates and sends 
   await expect(ops.send(body, { ...admin, id: 3 })).rejects.toMatchObject({ status: 404 });
   expect((await repository.items(sent.runs[0])).length).toBe(1);
 });
+test('a Shed follows the same bulk preview, queue, approval and visibility rules as a PEB listing', async () => {
+  await db.warehouse.update({ where: { id: 101 }, data: { warehouseType: 'Shed', totalSpaceSqft: [250000] } });
+  const preview = await ops.preview({ enteredBy: employee.email }, admin);
+  expect(preview).toMatchObject({ count: 1, summary: { sent: [101], not_peb: [103] } });
+  const submitted = await ops.send({ request_id: randomUUID(), preview_id: preview.preview_id, confirmed_count: 1 }, admin);
+  await complete();
+  const run = submitted.runs[0];
+  const review = await service.detail(run, 101, admin);
+  expect(review.candidates).toContainEqual(expect.objectContaining({ field_key: 'warehouseType', verdict: 'BAD' }));
+  expect(review.stage).toBe('AI_REVIEW');
+  expect(review.entered_by).toBe(employee.email);
+  expect(review.fields.contactNumber).toEqual({ validation: 'PHONE_VALID' });
+  expect(await ops.counts({})).toMatchObject({ APPROVED: 0, AI_REVIEW: 1 });
+  await service.mutate(run, 101, 'approve', { request_id: randomUUID(), expected_version: 0, note: 'Checked type and area.' }, admin);
+  expect(await ops.counts({})).toMatchObject({ APPROVED: 1, AI_REVIEW: 0 });
+  expect(await source.matchingIds({ reviewStage: 'APPROVED' })).toEqual([101]);
+  expect(await db.warehouseFieldReview.count()).toBe(0);
+});
 test('preview-to-send races skip newly pending items while still admitting the rest', async () => {
   const preview = await ops.preview({}, admin);
   await send([101]);

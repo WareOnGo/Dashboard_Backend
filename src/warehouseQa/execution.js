@@ -8,13 +8,23 @@ const { settings } = require('./modelConfig');
 // changes that do not alter the SOP version. No model response selects this policy.
 const execution = Object.freeze({
   version: 1,
+  phone_metadata_version: require('libphonenumber-js/package.json').version,
   profile_hash: engine.profileHash,
   policy_version: engine.profile.policy_version,
   registry_hash: hash(engine.registry),
   engine_hash: hash(
-    ['engine.js', 'normalization.js', 'eligibility.js', 'reviewComments.js', 'inference.js'].map((file) =>
-      fs.readFileSync(path.join(__dirname, file), 'utf8')
-    )
+    [
+      'engine.js',
+      'textChecks.js',
+      'localChecks.js',
+      'source.js',
+      'answers.js',
+      '../utils/warehouseContact.js',
+      'normalization.js',
+      'eligibility.js',
+      'reviewComments.js',
+      'inference.js'
+    ].map((file) => fs.readFileSync(path.join(__dirname, file), 'utf8'))
   ),
   schema_hash: hash(engine.policy['MODEL_OUTPUT.V1']),
   settings

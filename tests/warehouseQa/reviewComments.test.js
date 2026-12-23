@@ -76,8 +76,8 @@ test('legacy floor-strength notes ask about the unknown unit without rewriting t
   expect(candidate).toEqual(before);
 });
 
-test('an older flag does not call newly approved conditional fire wording a placeholder', () => {
-  const fields = { 'warehouseData.fireSafetyMeasures': 'As per requirement' };
+test('an older flag explains when conditional fire wording is allowed', () => {
+  const fields = { 'warehouseData.fireSafetyMeasures': 'As per requirement', 'warehouseData.fireNocAvailable': false };
   const candidate = {
     findings: [
       {
@@ -90,7 +90,8 @@ test('an older flag does not call newly approved conditional fire wording a plac
     ]
   };
   const before = structuredClone(candidate);
-  expect(candidateComment(candidate, fields)).toContain('current SOP allows this wording');
+  expect(candidateComment(candidate, fields)).toContain('allows');
+  expect(candidateComment(candidate, { ...fields, 'warehouseData.fireNocAvailable': true })).toContain('installed');
   expect(candidateComment(candidate, fields)).not.toMatch(/is missing|replace this placeholder/i);
   expect(candidate).toEqual(before);
 });

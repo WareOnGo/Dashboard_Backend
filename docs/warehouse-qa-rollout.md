@@ -2,7 +2,13 @@
 
 **Current release: an admin starts QA for selected warehouse IDs, reviews the flags, then assigns approved fields through the normal employee workflow.** Optional [Ramesh assignment alerts](field-review.md#qa-assignment-whatsapp-alerts) have a separate migration and server configuration. A scheduler and operational alerts are not prerequisites. Their backlog and inactive templates are documented in [future automation](warehouse-qa-future-automation.md).
 
-This is a deployment procedure, not a record of a completed production deployment. See the [readiness report](warehouse-qa-production-readiness.md) for verification. Local source reads and disposable fixture tests have not created production employee tasks.
+## Updating an existing installation to SOP 0.9
+
+Keep the existing permissions, queue, handoff mode and notification settings. This policy update needs no schema changes or backfill. The database setup below applies to initial installation.
+
+Submit eligible PEB and Shed IDs through **Send to AI review → Enter IDs or upload a file** for a fresh evaluation. The filtered bulk action skips previously submitted warehouses. The existing policy check prevents assignment from an outdated evaluation. Earlier decisions and active employee assignments stay in place. Do not resend open assignments.
+
+See the [verification report](warehouse-qa-0.9-verification.md) and [current checks](warehouse-qa.md#verification).
 
 ## Database and configuration
 
@@ -32,7 +38,7 @@ Deploy matching backend and frontend releases through normal CI. Both repositori
 
 Query admin `/api/ai-qa/config` and `/api/ai-qa/health` to verify source, handoff mode, execution hash, storage access and queue state. Existing warehouse and manual field-review endpoints must remain functional. Health verifies local configuration/queue state; it does not make a paid model request.
 
-Use an authorized controlled PEB batch in **Flagged for review → AI flags → Run QA**. The UI enqueues once and calls admin-only `POST /api/ai-qa/runs/:id/process` with `{}` to advance existing work. This keeps processing inside HTTP requests and does not depend on idle background CPU. Each call uses the bounded worker; the browser allows 105 seconds. Background timers remain opportunistic helpers, never selectors of new warehouses.
+Use an authorized controlled PEB and Shed batch in **Flagged for review → AI flags → Send to AI review**. The UI enqueues once and calls admin-only `POST /api/ai-qa/runs/:id/process` with `{}` to advance existing work. This keeps processing inside HTTP requests and does not depend on idle background CPU. Each call uses the bounded worker; the browser allows 105 seconds. Background timers remain opportunistic helpers, never selectors of new warehouses.
 
 Progress is stored in PostgreSQL. Reopening AI flags discovers unfinished runs before completed history and resumes them; a lost processing response can be resumed without creating another batch. If the page is closed, work remains saved and can resume on return. Do not promise unattended completion while all clients are closed on a host with suspended background CPU—that is the later automation phase.
 
@@ -42,7 +48,7 @@ Verify a source change during review, a duplicate manual field, lost-response re
 
 ## Recovery and release scope
 
-Failed evaluations remain visible and cannot be treated as clean. Restore provider connectivity/configuration before retrying. A policy/engine/schema/model change requires a new batch; old evaluations remain history. The current profile covers PEB text/cross-field checks. Photos and undeclared SOP rules are outside scope.
+Failed evaluations remain visible and cannot be treated as clean. Restore provider connectivity/configuration before retrying. Run a fresh batch after a policy, engine, schema or model change. Earlier evaluations remain in history. The current profile covers PEB and Shed listings. It counts distinct gallery photos and leaves image content to the reviewer.
 
 Publish the QA source, route/container integration, additive schema/migration, frontend components/services, tests and these docs together. The backend's pre-existing `scripts/normalizeUploadedBy.js` edit is unrelated and should not be included in this QA change accidentally. Keep `.env`, private production snapshots and workspace-only reports out of commits; the runtime needs the bundled policy JSON, not a neighboring lab directory.
 

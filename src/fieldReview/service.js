@@ -90,6 +90,14 @@ const plainWarehouse = row => {
   } = row;
   return { ...visible, alt_phone_number: maskValue(alt_phone_number) };
 };
+// The editor can show a legacy gallery even when media.images is missing.
+// Only an explicit correction can adopt those images into the saved gallery.
+const legacyImages = (warehouse, value) =>
+  !Array.isArray(warehouse?.media?.images) && !!value?.images?.length;
+function changesField(warehouse, key, current, proposed, correction) {
+  return !sameValue(current, proposed, key) ||
+    (correction && key === 'media' && legacyImages(warehouse, current));
+}
 function scrubFlag(flag, reveal = false) {
   if (!byKey[flag.fieldKey]?.sensitive || reveal) return flag;
   const copy = {
@@ -277,9 +285,10 @@ class FieldReviewService {
         },
         currentValue,
         currentVersion,
+        ...(flag.fieldKey === 'media' && legacyImages(warehouse, currentValue) ? { legacyImages: true } : {}),
         replacementRequired: {
           CURRENT: false,
-          PROPOSED: !sameValue(flag.proposedValue, currentValue, flag.fieldKey),
+          PROPOSED: changesField(warehouse, flag.fieldKey, currentValue, flag.proposedValue, flag.resolution === 'CORRECTION'),
           BASELINE: !sameValue(flag.baselineValue, currentValue, flag.fieldKey)
         },
         hasEditHistory: currentVersion > 0 || legacyKeys.has(flag.fieldKey),
@@ -632,7 +641,8 @@ class FieldReviewService {
         || !(deciding ? flag.status === 'AWAITING_ADMIN' : ['NEEDS_RESPONSE', 'CHANGES_REQUESTED'].includes(flag.status))) return [];
       if (await this.version(tx, warehouse.id, 'media') !== (deciding ? body.currentVersion : body.baselineVersion)) return [];
       const selectedValue = deciding ? body.choice === 'BASELINE' ? flag.baselineValue : flag.proposedValue : body.proposedValue;
-      if (deciding && sameValue(selectedValue, getValue(warehouse, 'media'), 'media')) return [];
+      if (deciding && !changesField(warehouse, 'media', getValue(warehouse, 'media'), selectedValue,
+        body.choice === 'PROPOSED' && flag.resolution === 'CORRECTION')) return [];
       let media;
       try { media = parseValue('media', selectedValue); }
       catch (e) { fail(400, 'INVALID_FIELD_VALUE', e.issues?.[0]?.message || e.message); }
@@ -690,7 +700,7 @@ class FieldReviewService {
       } catch (e) {
         fail(400, 'INVALID_FIELD_VALUE', e.issues?.[0]?.message || e.message);
       }
-      if (body.resolution === 'CORRECTION' && sameValue(proposal, baseline, flag.fieldKey)) fail(400, 'NO_CHANGE_REQUIRED', 'Choose No change needed and explain how you verified the existing value.');
+      if (body.resolution === 'CORRECTION' && !changesField(warehouse, flag.fieldKey, baseline, proposal, true)) fail(400, 'NO_CHANGE_REQUIRED', 'Choose No change needed and explain how you verified the existing value.');
       const editors = await lastEditors(tx, warehouse.id, [flag.fieldKey]);
       const data = {
         baselineValue: J(baseline),
@@ -776,7 +786,8 @@ class FieldReviewService {
       const conflict = flag.baselineVersion !== currentVersion;
       if (!conflict && body.choice !== 'PROPOSED') fail(400, 'INVALID_DECISION', 'Use the ordinary verification action when the live field has not changed.');
       let final = body.choice === 'CURRENT' ? current : body.choice === 'BASELINE' ? flag.baselineValue : flag.proposedValue;
-      const replacing = !sameValue(final, current, flag.fieldKey);
+      const replacing = changesField(warehouse, flag.fieldKey, current, final,
+        body.choice === 'PROPOSED' && flag.resolution === 'CORRECTION');
       if (!replacing) final = current;
       if (conflict && replacing && (!body.reason?.trim() || body.confirmed !== true)) fail(400, 'CONFIRMATION_REQUIRED', 'Replacing the current value requires a reason and explicit confirmation.');
       if (replacing) {

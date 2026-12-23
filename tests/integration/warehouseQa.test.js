@@ -347,13 +347,13 @@ test('legacy replacement failures retain the older review and saved admin work s
   );
 });
 
-test('mixed batches queue only PEB and audit each skipped warehouse without evaluating it', async () => {
+test('mixed batches queue only PEB and Shed and audit each skipped warehouse without evaluating it', async () => {
   const types = ['PEB', 'RCC', 'BTS', 'Shed', null, '\u00a0peB\u00a0'];
   source.load.mockImplementation(async (ids) => ids.map((id) => row(id, { warehouseType: types[id - 1] })));
   const run = await service.create(batch([1, 2, 3, 4, 5, 6]), actor);
-  expect(run).toMatchObject({ queued: 2, skipped: 4 });
+  expect(run).toMatchObject({ queued: 3, skipped: 3 });
   const items = await repository.items(run.id);
-  for (const item of items.filter((item) => [2, 3, 4, 5].includes(item.warehouseId))) {
+  for (const item of items.filter((item) => [2, 3, 5].includes(item.warehouseId))) {
     expect(item.status).toBe('SKIPPED');
     expect(item.result).toBeNull();
     const events = await repository.events(run.id, item.warehouseId);
@@ -368,16 +368,14 @@ test('mixed batches queue only PEB and audit each skipped warehouse without eval
       }
     });
   }
-  const claims = [await repository.claim(), await repository.claim(), await repository.claim()];
-  expect(
-    claims
-      .filter(Boolean)
-      .map((item) => item.warehouseId)
-      .sort()
-  ).toEqual([1, 6]);
+  expect(items.filter(item => item.status === 'QUEUED').map(item => item.warehouseId).sort()).toEqual([1, 4, 6]);
+  const claims = [await repository.claim(), await repository.claim()];
+  expect(claims.map(item => item.warehouseId).sort()).toEqual([1, 4]);
+  expect(await repository.claim()).toBeUndefined(); // Both inference slots are occupied.
+  expect((await repository.item(run.id, 6)).status).toBe('QUEUED');
 });
 
-test('a worker skips non-PEB work queued by an older policy and preserves historical evidence', async () => {
+test('a worker skips excluded work queued by an older policy and preserves historical evidence', async () => {
   const id = randomUUID();
   await repository.insertRun(id, 'old-policy', actor, {});
   const snapshot = row(2, { warehouseType: 'RCC' });
@@ -406,7 +404,7 @@ test('a worker skips non-PEB work queued by an older policy and preserves histor
   });
 });
 
-test('old non-PEB reviews leave the active queue and metrics but remain readable and exportable', async () => {
+test('old excluded reviews leave the active queue and metrics but remain readable and exportable', async () => {
   const id = randomUUID();
   await repository.insertRun(id, 'historical-policy', actor, {});
   const types = ['PEB', 'RCC', 'BTS', 'Shed', null, '\tpeB\n', '\u00a0PEB\u00a0'];
@@ -416,15 +414,15 @@ test('old non-PEB reviews leave the active queue and metrics but remain readable
     await repository.insertItem(id, snapshot, { status: 'COMPLETED', result: historical });
   }
   const page = await service.list('inbox');
-  expect(page.total).toBe(3);
-  expect(page.warehouses.map((item) => item.warehouse_id).sort((a, b) => a - b)).toEqual([1, 6, 7]);
+  expect(page.total).toBe(4);
+  expect(page.warehouses.map((item) => item.warehouse_id).sort((a, b) => a - b)).toEqual([1, 4, 6, 7]);
   expect(page.metrics.pending).toBe(page.warehouses.reduce((n, item) => n + item.candidates.length, 0));
-  expect((await service.summary()).pending_warehouses).toBe(3);
-  expect(await repository.inbox()).toHaveLength(3);
+  expect((await service.summary()).pending_warehouses).toBe(4);
+  expect(await repository.inbox()).toHaveLength(4);
   const runs = await service.runs();
   expect(runs.find((run) => run.id === id)).toMatchObject({
     warehouse_count: 7,
-    eligible_warehouse_count: 3
+    eligible_warehouse_count: 4
   });
   const before = await repository.item(id, 2);
   expect(await service.detail(id, 2)).toMatchObject({
@@ -466,7 +464,7 @@ test('old non-PEB reviews leave the active queue and metrics but remain readable
 test('scope removal archives existing excluded reviews once per WHID without losing notes or evidence', async () => {
   const id = randomUUID();
   await repository.insertRun(id, 'archive-fixture', actor, {});
-  for (const [index, type] of ['PEB', 'RCC', 'BTS', 'Shed'].entries()) {
+  for (const [index, type] of ['PEB', 'RCC', 'BTS', 'Other'].entries()) {
     const snapshot = row(index + 1, { warehouseType: type });
     const historical = { ...result(row(index + 1)), fields: snapshot.fields };
     historical.candidates[0].admin_note = 'Preserve this existing admin note.';

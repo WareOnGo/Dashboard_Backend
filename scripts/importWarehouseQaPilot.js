@@ -3,7 +3,18 @@ const fs = require('node:fs');
 const { z } = require('zod');
 const { QaRepository } = require('../src/warehouseQa/repository');
 const { hash } = require('../src/warehouseQa/common');
-const { acceptAi } = require('../src/warehouseQa/engine');
+const { evaluationProvenance } = require('../src/warehouseQa/inference');
+const { acceptAi, aiRequest, assemble, profile } = require('../src/warehouseQa/engine');
+
+// Archived QA artifacts can contain rules and dependencies retired in later policies.
+const archivedPolicies = new Map(
+  [
+    ['0.5', require('../src/warehouseQa/policy.v0.5.json')],
+    ['0.6', require('../src/warehouseQa/policy.v0.6.json')],
+    ['0.7', require('../src/warehouseQa/policy.v0.7.json')],
+    ['0.8', require('../src/warehouseQa/policy.v0.8.json')]
+  ].map(([version, rules]) => [version, Object.fromEntries(rules.map((r) => [r.id, r]))])
+);
 
 function localUrl(value) {
   const url = new URL(value);
@@ -19,6 +30,28 @@ function localUrl(value) {
   )
     throw new Error('Pilot import requires the isolated local warehouse_qa database.');
   return url.toString();
+}
+
+function validateArtifact({ snapshot, result, artifact }) {
+  if (!artifact) return;
+  if (Object.keys(artifact).length === 1 && artifact.provenance && result.model?.call_required === false) {
+    // A literal-only evaluation saves provenance without a request or model output.
+    // Reproduce the checks, without contacting a provider or changing admin decisions.
+    const plan = aiRequest(snapshot, snapshot.as_of_date);
+    if (
+      plan.request.requested_checks.length ||
+      hash(artifact.provenance) !== hash(evaluationProvenance(plan)) ||
+      hash(result.checks) !== hash(assemble(snapshot, plan.host, result.model).checks)
+    )
+      throw new Error('Pilot host evaluation cannot be reproduced.');
+    return;
+  }
+  const { request, raw_output } = artifact;
+  if (!request || !raw_output) throw new Error('Incomplete pilot model artifact.');
+  const archived = archivedPolicies.get(request.policy_version);
+  if (!archived && request.policy_version !== profile.policy_version)
+    throw new Error('Unknown pilot policy version.');
+  acceptAi(snapshot, request, raw_output, archived);
 }
 
 async function importPilot(db, input, apply = false) {
@@ -44,7 +77,7 @@ async function importPilot(db, input, apply = false) {
       item.snapshot.snapshot_id !== item.result.snapshot_id
     )
       throw new Error('Pilot snapshot does not match the reviewed result.');
-    if (item.artifact) acceptAi(item.snapshot, item.artifact.request, item.artifact.raw_output);
+    validateArtifact(item);
   }
   if (!apply)
     return {

@@ -100,7 +100,7 @@ beforeEach(async () => {
       handoverDate: new Date(form.handoverDate),
       builtup_area: '10000 sq ft',
       carpet_area: '9000 sq ft',
-      WarehouseData: { create: { ...warehouseData, powerKva: '5' } }
+      WarehouseData: { create: { ...warehouseData, powerKva: '5 watts' } }
     }
   });
 });
@@ -500,7 +500,7 @@ describe('deleted warehouse review cleanup', () => {
 
 describe('admin media flags from AI review', () => {
   const gallery = {
-    images: ['https://media.example.test/warehouse.jpg'],
+    images: [1, 2, 3, 4].map(n => 'https://media.example.test/warehouse-' + n + '.jpg'),
     videos: ['https://media.example.test/walkthrough.mp4'],
     docs: ['https://media.example.test/plan.pdf']
   };
@@ -521,9 +521,9 @@ describe('admin media flags from AI review', () => {
     expect(context(refreshed).context_hash).toMatch(/^[a-f0-9]{64}$/);
     expect(context(refreshed).context_hash).not.toBe(context(review).context_hash);
     expect(refreshed.snapshot_id).toBe(review.snapshot_id);
-    expect(refreshed.fields).not.toHaveProperty('media');
-    expect((await repository.item(run.id, whid)).snapshot.fields).not.toHaveProperty('media');
-    expect(refreshed.candidates.some((candidate) => candidate.field_key === 'media')).toBe(false);
+    expect(refreshed.fields.media).toEqual({ imageCount: 0, verified: false });
+    expect((await repository.item(run.id, whid)).snapshot.fields.media).toEqual(refreshed.fields.media);
+    expect(refreshed.candidates.filter(c => c.field_key === 'media')).toHaveLength(1);
   });
 
   test('media hands off with human origin, a saved gallery and one warehouse audit, then follows normal verification', async () => {
@@ -604,6 +604,7 @@ describe('admin media flags from AI review', () => {
     ['forged context', { context_hash: '0'.repeat(64) }, 'QA_CONTEXT_CHANGED'],
     ['AI miss attribution', { missed_rule_id: 'F.CLEAR_HEIGHT' }, 'QA_INVALID_REVIEW']
   ])('%s cannot create a media flag or partial decisions', async (_label, changes, code) => {
+    await seed(gallery);
     const { run, review } = await evaluated();
     const before = await repository.item(run.id, whid);
     await expect(confirm(run, approval(review, { human: [flag(review, changes)] }))).rejects.toMatchObject({ code });
@@ -641,7 +642,7 @@ test('approved AI/human flags enter the ordinary employee workflow atomically an
   expect((await repository.events(run.id, whid)).filter((event) => event.action === 'CONFIRM')).toHaveLength(
     1
   );
-  expect((await db.warehouseData.findUnique({ where: { warehouseId: whid } })).powerKva).toBe('5');
+  expect((await db.warehouseData.findUnique({ where: { warehouseId: whid } })).powerKva).toBe('5 watts');
   const flag = assigned.flags.find((item) => item.fieldKey === power);
   const submitted = await fieldReviews.respond(
     assigned.id,
@@ -674,6 +675,44 @@ test('approved AI/human flags enter the ordinary employee workflow atomically an
     origin: 'AI'
   });
   expect((await db.warehouseData.findUnique({ where: { warehouseId: whid } })).powerKva).toBe('250 kVA');
+});
+
+test('a dock ratio can be flagged, corrected and verified without altering the raw snapshot', async () => {
+  const where = { id: whid };
+  await db.warehouse.update({ where, data: { numberOfDocks: '2:1' } });
+  const { run, review } = await evaluated();
+  const dock = review.candidates.find(c => c.field_key === 'numberOfDocks');
+  expect(dock.findings).toContainEqual(expect.objectContaining({ case_code: 'DOCK_FORMAT', verdict: 'BAD' }));
+  const saved = await confirm(run, approval(review, { approve: ['numberOfDocks'] }));
+  const assigned = await fieldReviews.detail(saved.handoff.review_id, employee);
+  const [flag] = assigned.flags;
+  expect(flag).toMatchObject({ fieldKey: 'numberOfDocks', origin: 'AI' });
+  const propose = proposedValue => fieldReviews.respond(assigned.id, flag.id, {
+    requestId: randomUUID(), version: flag.version, baselineVersion: flag.currentVersion,
+    resolution: 'CORRECTION', proposedValue, explanation: 'Confirmed the dock count with the owner.'
+  }, employee);
+  await expect(propose('3:2')).rejects.toMatchObject({ code: 'INVALID_FIELD_VALUE' });
+  const { flags: [pending] } = await propose('02');
+  expect(pending.status).toBe('AWAITING_ADMIN');
+  expect((await db.warehouse.findUnique({ where })).numberOfDocks).toBe('2:1');
+  await fieldReviews.decide(assigned.id, flag.id, {
+    requestId: randomUUID(), version: pending.version, currentVersion: pending.currentVersion, choice: 'PROPOSED'
+  }, admin);
+  expect((await db.warehouse.findUnique({ where })).numberOfDocks).toBe('02');
+  expect((await repository.item(run.id, whid)).snapshot.fields.numberOfDocks).toBe('2:1');
+});
+
+test('changing Fire NOC before confirming an absent equipment finding prevents assignment', async () => {
+  const where = { warehouseId: whid };
+  const key = 'warehouseData.fireSafetyMeasures';
+  await db.warehouseData.update({ where, data: { fireNocAvailable: true, fireSafetyMeasures: 'NA' } });
+  const { run, review } = await evaluated();
+  expect(review.candidates.find(c => c.field_key === key).findings)
+    .toContainEqual(expect.objectContaining({ case_code: 'NOC_DETAILS_ABSENT', verdict: 'BAD' }));
+  await db.warehouseData.update({ where, data: { fireNocAvailable: false } });
+  await expect(confirm(run, approval(review, { approve: [key] }))).rejects.toMatchObject({ code: 'QA_SOURCE_CHANGED' });
+  expect((await repository.item(run.id, whid)).result.staleness.changed_fields).toEqual(['warehouseData.fireNocAvailable']);
+  expect(await db.warehouseFieldReview.count()).toBe(0);
 });
 
 test.each(['power value', 'power revision', 'cross-field dependency', 'RCC', 'BTS', 'broker', 'deleted'])(
@@ -908,4 +947,101 @@ test('confirmation waits for an in-flight source edit and checks the committed v
   await edit;
   await rejected;
   expect(await db.warehouseFieldReview.count()).toBe(0);
+});
+
+test('one photo task covers both count failures and hands off the real gallery', async () => {
+  const media = { images: ['https://media.example.test/one.jpg'], videos: [], docs: [] };
+  await db.warehouse.update({ where: { id: whid }, data: { media, wogVerified: true } });
+  const { run, review } = await evaluated();
+  expect(review.fields.media).toEqual({ imageCount: 1, verified: true });
+  const photos = review.candidates.filter(candidate => candidate.field_key === 'media');
+  expect(photos).toHaveLength(1);
+  expect(photos[0].findings.map(f => f.rule_id)).toEqual(['F.MEDIA_COUNT', 'X.VERIFIED_PHOTOS']);
+  const saved = await confirm(run, approval(review, { approve: ['media'] }));
+  const assigned = await fieldReviews.detail(saved.handoff.review_id, employee);
+  expect(assigned.flags).toHaveLength(1);
+  expect(assigned.flags[0]).toMatchObject({ origin: 'AI', fieldKey: 'media', originalValue: media });
+});
+
+test.each([
+  ['media', { media: { images: [] } }, { media: { images: ['a','b','c','d'] } }],
+  ['warehouseType', { warehouseType: 'Shed', totalSpaceSqft: [250000] }, { totalSpaceSqft: [249999] }],
+  ['contactNumber', { contactNumber: '9999999999' }, { contactNumber: '9876543210' }],
+  ['postalCode', { postalCode: '560001', state: 'Delhi' }, { state: 'Karnataka' }],
+  ['ratePerSqft', { ratePerSqft: '900', listing_type: 'Rent' }, { listing_type: 'Sale' }]
+])('approval checks the current evidence before creating a %s task', async (field, before, after) => {
+  const where = { id: whid };
+  await db.warehouse.update({ where, data: before });
+  const { run, review } = await evaluated();
+  expect(review.candidates.some(candidate => candidate.field_key === field)).toBe(true);
+  await db.warehouse.update({ where, data: after });
+  await expect(confirm(run, approval(review, { approve: [field] }))).rejects.toMatchObject({ code: 'QA_SOURCE_CHANGED' });
+  expect(await db.warehouseFieldReview.count()).toBe(0);
+});
+
+describe('QA corrections survive employee response, verification and recheck', () => {
+  const images = [1, 2, 3, 4].map(id => 'https://media.example.test/' + id + '.jpg');
+  const gallery = { images, videos: [], docs: [] };
+  const where = { id: whid };
+  async function sendForCorrection(key, data) {
+    await db.warehouse.update({ where, data });
+    const { run, review } = await evaluated();
+    expect(review.candidates.map(c => c.field_key)).toContain(key);
+    const saved = await confirm(run, approval(review, { approve: [key] }));
+    const task = await fieldReviews.detail(saved.handoff.review_id, employee);
+    expect(task.flags).toHaveLength(1);
+    expect(task.flags[0].fieldKey).toBe(key);
+    return task;
+  }
+  async function verify({ id, flags: [flag] }, proposedValue) {
+    const correction = proposedValue !== undefined;
+    const response = await fieldReviews.respond(id, flag.id, {
+      requestId: randomUUID(), version: flag.version, baselineVersion: flag.currentVersion,
+      resolution: correction ? 'CORRECTION' : 'NO_CHANGE', proposedValue,
+      explanation: 'Checked the recorded value with the owner.'
+    }, employee);
+    const [submitted] = response.flags;
+    expect(submitted.status).toBe('AWAITING_ADMIN');
+    expect(submitted.replacementRequired.PROPOSED).toBe(correction);
+    const verified = await fieldReviews.decide(id, flag.id, {
+      requestId: randomUUID(), version: submitted.version, currentVersion: submitted.currentVersion,
+      choice: 'PROPOSED'
+    }, admin);
+    expect(verified.flags[0].status).toBe('VERIFIED');
+    return db.warehouse.findUnique({ where });
+  }
+
+  test.each([
+    ['dockDimension', { dockDimension: '8x10' }, '8 x 10 feet'],
+    ['floorStrengthPerSqm', { floorStrengthPerSqm: '4' }, '4 tonnes/sq m'],
+    ['contactNumber', { contactNumber: '98765\u00a043210' }, '+919876543210'],
+    ['contactNumber', { contactNumber: '+44 7400123456' }, '+447400123456'],
+    ['contactNumber', { contactNumber: '98765-43210' }, '+919876543210'],
+    ['alt_phone_number', { alt_phone_number: '\ufeff9876543210' }, '+919876543210'],
+    ['media', { photos: images.join(', ') }, gallery]
+  ])('a confirmed %s correction is saved and no longer flagged', async (key, before, after) => {
+    const task = await sendForCorrection(key, before);
+    if (key === 'media') expect(task.flags[0]).toMatchObject({ legacyImages: true, currentValue: gallery });
+    const saved = await verify(task, after);
+    expect(saved[key]).toEqual(after);
+    const [fresh] = await source.load([whid], 'RECHECK');
+    expect(result(fresh).candidates.map(c => c.field_key)).not.toContain(key);
+  });
+
+  test('a no-change response never adopts legacy photos implicitly', async () => {
+    const task = await sendForCorrection('media', { photos: images.join(', ') });
+    const saved = await verify(task);
+    expect(saved.media).toBeNull();
+    expect(saved.photos).toBe(images.join(', '));
+  });
+
+  test('repeating one photo cannot meet either verified gallery check', async () => {
+    const media = { ...gallery, images: Array(4).fill(images[0]) };
+    await db.warehouse.update({ where, data: { media, wogVerified: true } });
+    const { review } = await evaluated();
+    expect(review.fields.media.imageCount).toEqual(1);
+    expect(review.manual_fields.find(f => f.key === 'media').value.images).toEqual([images[0]]);
+    const candidate = review.candidates.find(c => c.field_key === 'media');
+    expect(candidate.findings.map(f => f.rule_id)).toEqual(['F.MEDIA_COUNT', 'X.VERIFIED_PHOTOS']);
+  });
 });

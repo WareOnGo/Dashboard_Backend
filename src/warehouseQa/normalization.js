@@ -50,6 +50,12 @@ function measured(value, key) {
     basis = 'UNKNOWN';
   if (key === 'warehouseData.powerKva' && /^as\s+per\s+requirement$/i.test(text))
     return { values: null, unit: null, basis: 'ON_REQUEST' };
+  if (key === 'warehouseData.powerKva') {
+    // Only a stated load may precede a note. Never strip an unknown unit.
+    const load = text.match(/^(\d+(?:\.\d+)?|\.\d+)\s*(kva|hp)(?=[\s,(])/i);
+    if (load) text = load[1] + ' ' + load[2];
+  }
+  if (key === 'dockDimension') text = text.replaceAll('*', 'x');
   const contract = contracts[key];
   const allowed =
     key === 'liftLoadCapacity'
@@ -70,7 +76,7 @@ function measured(value, key) {
       }
     }
   if (!unit && key === 'floorStrengthPerSqm') {
-    const match = text.match(new RegExp('^(' + DEC + ')\\s*(?:T|MT|tonnes?|tons?)$', 'i'));
+    const match = text.match(/^([+-]?(?:\d+(?:\.\d+)?|\.\d+))\s*(?:t|mt|tonnes?|tons?)(?:\s*(?:\/|per)\s*(?:sq\.?\s*m\.?|m[²2]))?$/i);
     if (match) {
       text = match[1];
       unit = 'tonnes/sq m';
@@ -80,7 +86,7 @@ function measured(value, key) {
   const parts = text.split(/\s*[x×]\s*/i);
   if (parts.length !== (contract.parts || 1)) return { values: null, unit, basis: 'INVALID' };
   const values = parts.map((p) =>
-    scalar(/^\d{1,3}(?:,\d{3})+(?:\.\d+)?$/.test(p) ? p.replaceAll(',', '') : p)
+    scalar(/^(?:\d{1,3}(?:,\d{3})+|\d{1,2}(?:,\d{2})+,\d{3})(?:\.\d+)?$/.test(p) ? p.replaceAll(',', '') : p)
   );
   if (values.some((v) => v === null)) return { values: null, unit, basis: 'UNSUPPORTED_OR_INVALID' };
   if (!unit) {

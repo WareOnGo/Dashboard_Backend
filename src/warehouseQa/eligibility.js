@@ -24,7 +24,7 @@ function requireEligible(row) {
       'QA_OUT_OF_SCOPE',
       reason === 'SKIPPED_BROKER'
         ? 'Broker listings are outside this QA policy.'
-        : 'This QA policy applies only to PEB listings. This record cannot be evaluated or assigned.'
+        : 'This QA policy applies only to PEB and Shed listings. This record cannot be evaluated or assigned.'
     );
 }
 

@@ -8,7 +8,7 @@ test('QA field keys remain compatible with the existing manual review contract',
   const manual = new Map(fields.map((field) => [field.key, field]));
   for (const field of Object.values(registry)) {
     expect(manual.get(field.key)).toBeDefined();
-    expect(manual.get(field.key).sensitive).not.toBe(true);
+    if (manual.get(field.key).sensitive) expect(field.localOnly).toBe(true);
   }
   for (const id of [...profile.code_rules, ...profile.ai_rules]) {
     expect(policy[id]).toBeDefined();

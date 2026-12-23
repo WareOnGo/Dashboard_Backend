@@ -15,6 +15,7 @@ function reviewDependencies(result) {
   for (const candidate of result.candidates.filter((item) => item.decision === 'APPROVED')) {
     keys.add(candidate.field_key);
     for (const finding of candidate.findings) {
+      if (finding.rule_id === 'Q.DOMAIN_SPELLING') continue; // Only the target contributes evidence.
       // Unknown historical rules must not silently lose their evidence dependencies.
       for (const key of policy[finding.rule_id]?.inputs || Object.keys(registry)) keys.add(key);
     }
@@ -23,6 +24,10 @@ function reviewDependencies(result) {
       for (const key of Object.keys(registry)) keys.add(key);
     }
   }
+  // A manual gallery flag was just checked against the current gallery hash
+  // in the same transaction. A machine count flag still needs its snapshot.
+  if (result.candidates.some(c => c.field_key === 'media' && c.source === 'ADMIN'
+    && c.context_hash && c.decision === 'APPROVED')) keys.delete('media');
   return [...keys];
 }
 

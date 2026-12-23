@@ -1,8 +1,8 @@
 const { byKey } = require('../fieldReview/fields');
 const { clone, hash } = require('./common');
 
-// These fields are reviewed by the admin, not evaluated by the QA model. Keep
-// them out of the inference registry, source projection and execution identity.
+// The admin can review the full gallery under a separate content and version hash.
+// Automatic checks see only the photo count and verification flag.
 const manualKeys = new Set(['media']);
 
 function contextFields(warehouseId, setup = {}) {

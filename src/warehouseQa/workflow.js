@@ -20,7 +20,8 @@ function adjudicate(candidate, body, stamp) {
 
 function humanFlag(row, body, stamp, version = 0, manualFields = []) {
   const context = manualFields.find((field) => field.key === body.field_key);
-  const field = registry[body.field_key] || context;
+  if (body.field_key === 'media' && !context) invalid('Reload this review before flagging the media section.');
+  const field = context || registry[body.field_key];
   if (!field || (!context && !Object.hasOwn(row.fields, body.field_key)))
     invalid('Column is not in this snapshot.');
   if (context) {
@@ -32,7 +33,7 @@ function humanFlag(row, body, stamp, version = 0, manualFields = []) {
         'The media section changed while you were reviewing. Reload this review before assigning its media flag.'
       );
     if (body.missed_rule_id)
-      invalid('Media is not evaluated by this AI policy and cannot count as an AI miss.');
+      invalid('Gallery content is reviewed manually. The automatic check only counts photos.');
   } else if (body.context_hash) invalid('This QA field does not accept a media context hash.');
   if (
     body.missed_rule_id &&

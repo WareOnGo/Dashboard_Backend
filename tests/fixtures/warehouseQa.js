@@ -4,6 +4,9 @@ function row(id = 1, overrides = {}) {
     ...Object.fromEntries(Object.keys(engine.registry).map((key) => [key, null])),
     warehouseType: 'PEB',
     listing_type: 'Rent',
+    address: 'Whitefield',
+    contactPerson: 'Owner',
+    wallAndSecurityRoom: 'Boundary wall and CCTV',
     ratePerSqft: '20',
     isBroker: 'No',
     clearHeightFt: '30 feet',
@@ -33,20 +36,25 @@ function output(request) {
     request_id: request.request_id,
     results: request.requested_checks.map((check) => {
       const rule = engine.policy[check.rule_id];
-      const index = request.fields.findIndex((field) => rule.inputs.includes(field.field_key));
-      const value = request.fields[index].raw_value;
+      const keys =
+        check.rule_id === 'X.FIRE_NOC_DETAILS'
+          ? [check.field_key, 'warehouseData.fireNocAvailable']
+          : rule.inputs;
+      const evidence = keys.map((key) => {
+        const index = request.fields.findIndex((field) => field.field_key === key);
+        const value = request.fields[index].raw_value;
+        return {
+          kind: 'FIELD',
+          source_ref: '/fields/' + index + '/raw_value',
+          quote: typeof value === 'string' ? value : null
+        };
+      });
       return {
         ...check,
         case_code: rule.cases.find((c) => c.verdict === 'GOOD').code,
         explanation: 'Synthetic model fixture.',
         missing_inputs: [],
-        evidence: [
-          {
-            kind: 'FIELD',
-            source_ref: `/fields/${index}/raw_value`,
-            quote: typeof value === 'string' ? value : null
-          }
-        ]
+        evidence
       };
     })
   };

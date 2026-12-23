@@ -1,14 +1,17 @@
+const { validContactList } = require('../utils/warehouseContact');
+
 // Compare meaning without rewriting stored legacy values. Unit conversions are
 // deliberately excluded: changing units remains an explicit proposed value.
 const bareUnits = {
   approachRoadWidth: 'feet', clearHeightFt: 'feet', plinthHeightFt: 'feet',
-  dockDimension: 'feet', dockApronLengthFt: 'feet', gateSizeFt: 'feet',
-  floorStrengthPerSqm: 'tonnes/sq m', lightingDetails: 'lux', powerKva: 'kva',
+  dockApronLengthFt: 'feet', gateSizeFt: 'feet',
+  lightingDetails: 'lux', powerKva: 'kva',
 };
-const measured = new Set([...Object.keys(bareUnits), 'distance_from_highway', 'land_parcel_size', 'builtup_area', 'carpet_area', 'dimensions', 'centreHeight']);
-const numericText = new Set(['ratePerSqft','numberOfDocks','totalFloors','passengerLiftCount','serviceLiftCount','ventilationAirChangesPerDay','negotiated_rent','cam']);
+// Adding a missing opening or floor-load unit is a substantive correction.
+const measured = new Set([...Object.keys(bareUnits), 'dockDimension', 'floorStrengthPerSqm', 'distance_from_highway', 'land_parcel_size', 'builtup_area', 'carpet_area', 'dimensions', 'centreHeight']);
+const numericText = new Set(['ratePerSqft','totalFloors','passengerLiftCount','serviceLiftCount','ventilationAirChangesPerDay','negotiated_rent','cam']);
 const decimal = /^(?:\d+(?:\.\d+)?|\.\d+)$/;
-const ungroup = text => /^\d{1,3}(?:,\d{3})+(?:\.\d+)?$/.test(text) ? text.replaceAll(',', '') : text;
+const ungroup = text => /^(?:\d{1,3}(?:,\d{3})+|\d{1,2}(?:,\d{2})+,\d{3})(?:\.\d+)?$/.test(text) ? text.replaceAll(',', '') : text;
 function canonical(value, key) {
   if (key === 'media') return ['images', 'videos', 'docs'].map(kind => value?.[kind] || []);
   if (value == null || value === '') return null;
@@ -48,6 +51,13 @@ function canonical(value, key) {
   return { parts: parts.map(Number), unit };
 }
 function equivalent(a, b, key) {
+  if (a === b) return true;
+  // The same digits can fail QA due to punctuation, hidden characters or
+  // misplaced spaces. Keep a repair distinct through proposal and approval.
+  if (key === 'contactNumber' || key === 'alt_phone_number') {
+    const alternate = key === 'alt_phone_number';
+    if (validContactList(a, alternate) !== validContactList(b, alternate)) return false;
+  }
   return JSON.stringify(canonical(a, key)) === JSON.stringify(canonical(b, key));
 }
 module.exports = { equivalent };
